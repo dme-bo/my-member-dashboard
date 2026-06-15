@@ -22,3 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+.vercel
+.env*.local
+
+# Firebase credentials (CRITICAL - YOUR LEAKED FILE)
+firebase.js
+firebase.config.js
+firebase.json
