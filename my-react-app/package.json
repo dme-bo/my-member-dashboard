@@ -34,6 +34,7 @@
     "react-router-dom": "^7.10.0",
     "react-select": "^5.10.2",
     "react-to-print": "^3.2.0",
+    "react-window": "^1.8.10",
     "recharts": "^3.6.0",
     "xlsx": "^0.18.5"
   },
@@ -49,6 +50,10 @@
     "vite": "npm:rolldown-vite@7.2.5"
   },
   "overrides": {
-    "vite": "npm:rolldown-vite@7.2.5"
+    "vite": "npm:rolldown-vite@7.2.5",
+    "react-window": {
+      "react": "$react",
+      "react-dom": "$react-dom"
+    }
   }
 }
