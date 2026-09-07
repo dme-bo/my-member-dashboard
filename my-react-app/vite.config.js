@@ -1,5 +1,7 @@
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
+import nodemailer from 'nodemailer'
+import { handleFirestoreRequest } from './api/_lib/firestoreHandler.js'
 
 function allocationEmailDevApi() {
   return {
@@ -24,50 +26,42 @@ function allocationEmailDevApi() {
             }
 
             const env = loadEnv(server.config.mode, process.cwd(), '')
-            const apiKey = env.RESEND_API_KEY
-            const from = env.ALLOCATION_EMAIL_FROM || 'Brisk Olive <onboarding@resend.dev>'
+            const gmailUser = env.GMAIL_USER
+            const gmailAppPassword = env.GMAIL_APP_PASSWORD
 
-            if (!apiKey) {
+            res.setHeader('Content-Type', 'application/json')
+
+            if (!gmailUser || !gmailAppPassword) {
               res.statusCode = 500
-              res.setHeader('Content-Type', 'application/json')
-              res.end(JSON.stringify({ error: 'Missing RESEND_API_KEY environment variable.' }))
+              res.end(JSON.stringify({ error: 'Missing GMAIL_USER or GMAIL_APP_PASSWORD environment variable.' }))
               return
             }
 
-            const emailResponse = await fetch('https://api.resend.com/emails', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                from,
-                to,
-                subject,
-                text: body,
-                html: `<pre style="font-family: Arial, sans-serif; white-space: pre-wrap;">${String(body)
-                  .replace(/&/g, '&amp;')
-                  .replace(/</g, '&lt;')
-                  .replace(/>/g, '&gt;')
-                  .replace(/"/g, '&quot;')
-                  .replace(/'/g, '&#39;')}</pre>`,
-              }),
+            const transporter = nodemailer.createTransport({
+              service: 'gmail',
+              auth: { user: gmailUser, pass: gmailAppPassword },
             })
 
-            const responseText = await emailResponse.text()
-            res.statusCode = emailResponse.status
-            res.setHeader('Content-Type', 'application/json')
+            await transporter.sendMail({
+              from: `Brisk Olive <${gmailUser}>`,
+              to,
+              subject,
+              text: body,
+              html: `<pre style="font-family: Arial, sans-serif; white-space: pre-wrap;">${String(body)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;')}</pre>`,
+            })
 
-            if (!emailResponse.ok) {
-              res.end(responseText || JSON.stringify({ error: 'Failed to send email.' }))
-              return
-            }
-
-            res.end(responseText || JSON.stringify({ ok: true }))
+            res.statusCode = 200
+            res.end(JSON.stringify({ ok: true }))
           } catch (error) {
+            console.error('send-allocation-email (dev) error:', error)
             res.statusCode = 500
             res.setHeader('Content-Type', 'application/json')
-            res.end(JSON.stringify({ error: error?.message || 'Failed to send allocation email.' }))
+            res.end(JSON.stringify({ error: 'Failed to send allocation email.' }))
           }
         })
       })
@@ -75,59 +69,177 @@ function allocationEmailDevApi() {
   }
 }
 
-function verifyLoginDevApi() {
+function whatsappDevApi() {
+  const DEFAULT_API_URL = 'https://wa.viralmarketingtools.in/api/send'
+
+  const toWhatsAppNumber = (phone) => {
+    const digits = String(phone || '').replace(/\D/g, '')
+    if (!digits) return ''
+    if (digits.length === 10) return `91${digits}`
+    return digits
+  }
+
   return {
-    name: 'verify-login-dev-api',
+    name: 'whatsapp-dev-api',
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
-        if (req.method !== 'GET' || !req.url.startsWith('/api/verify-login')) {
+        if (req.method !== 'POST' || req.url !== '/api/send-whatsapp') {
           return next()
         }
 
-        const url = new URL(req.url, 'http://localhost')
-        const email = (url.searchParams.get('email') || '').trim().toLowerCase()
+        let rawBody = ''
+        req.on('data', (chunk) => { rawBody += chunk })
 
-        res.setHeader('Content-Type', 'application/json')
+        req.on('end', async () => {
+          res.setHeader('Content-Type', 'application/json')
+          try {
+            const { to, message } = rawBody ? JSON.parse(rawBody) : {}
+            if (!to || !message) {
+              res.statusCode = 400
+              res.end(JSON.stringify({ error: 'Missing to or message.' }))
+              return
+            }
 
-        if (!email) {
-          res.statusCode = 400
-          res.end(JSON.stringify({ ok: false, error: 'Missing email.' }))
-          return
+            const env = loadEnv(server.config.mode, process.cwd(), '')
+            const accessToken = env.WHATSAPP_ACCESS_TOKEN
+            const instanceId = env.WHATSAPP_INSTANCE_ID
+            const apiUrl = env.WHATSAPP_API_URL || DEFAULT_API_URL
+
+            if (!accessToken || !instanceId) {
+              res.statusCode = 500
+              res.end(JSON.stringify({ error: 'Missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_INSTANCE_ID environment variable.' }))
+              return
+            }
+
+            const number = toWhatsAppNumber(to)
+            if (!number) {
+              res.statusCode = 400
+              res.end(JSON.stringify({ error: 'Invalid phone number.' }))
+              return
+            }
+
+            const params = new URLSearchParams({
+              number,
+              type: 'text',
+              message,
+              instance_id: instanceId,
+              access_token: accessToken,
+            })
+
+            const response = await fetch(`${apiUrl}?${params.toString()}`, { method: 'GET' })
+            const responseText = await response.text()
+
+            if (!response.ok) {
+              console.error('WhatsApp API error (dev):', response.status, responseText)
+              res.statusCode = 502
+              res.end(JSON.stringify({ error: 'WhatsApp API request failed.' }))
+              return
+            }
+
+            res.statusCode = 200
+            res.end(JSON.stringify({ ok: true, providerResponse: responseText }))
+          } catch (error) {
+            console.error('send-whatsapp (dev) error:', error)
+            res.statusCode = 500
+            res.end(JSON.stringify({ error: 'Failed to send WhatsApp message.' }))
+          }
+        })
+      })
+    },
+  }
+}
+
+function hrEmployeesDevApi() {
+  const HR_EMPLOYEES_API_URL = 'https://hr.briskolive.com/api/external/employees'
+
+  return {
+    name: 'hr-employees-dev-api',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        if (req.method !== 'GET' || req.url !== '/api/hr-employees') {
+          return next()
         }
 
+        res.setHeader('Content-Type', 'application/json')
         try {
-          const response = await fetch('http://hr.briskolive.com:5000/api/onboarding')
+          const env = loadEnv(server.config.mode, process.cwd(), '')
+          const apiKey = env.HR_EMPLOYEES_API_KEY
+
+          if (!apiKey) {
+            res.statusCode = 500
+            res.end(JSON.stringify({ error: 'Missing HR_EMPLOYEES_API_KEY environment variable.' }))
+            return
+          }
+
+          const response = await fetch(HR_EMPLOYEES_API_URL, {
+            method: 'GET',
+            headers: { 'x-api-key': apiKey },
+          })
+
           if (!response.ok) {
+            const errorText = await response.text()
+            console.error('HR employees API error (dev):', response.status, errorText)
             res.statusCode = 502
-            res.end(JSON.stringify({ ok: false, error: 'Onboarding API unavailable.' }))
+            res.end(JSON.stringify({ error: 'Failed to fetch employees from HR API.' }))
             return
           }
 
-          const payload = await response.json()
-          const records = Array.isArray(payload) ? payload : payload.data || []
-          const normalize = (value) => String(value || '').trim().toLowerCase()
+          const data = await response.json()
+          const rawEmployees = Array.isArray(data) ? data : data?.employees || data?.data || []
+          const employees = rawEmployees
+            .filter((employee) => employee.is_current === true)
+            .map((employee) => ({
+              name: employee.name || employee.full_name || employee.employee_name || '',
+              email: employee.email || employee.email_id || employee.work_email || '',
+            }))
+            .filter((employee) => employee.name || employee.email)
+            .sort((a, b) => a.name.localeCompare(b.name))
 
-          const match = records.find(
-            (record) => normalize(record.officialEmail) === email || normalize(record.persEmail) === email
-          )
-
-          if (!match) {
-            res.end(JSON.stringify({ ok: false }))
-            return
-          }
-
-          res.end(JSON.stringify({ ok: true, email, name: match.name || '' }))
+          res.statusCode = 200
+          res.end(JSON.stringify({ employees }))
         } catch (error) {
+          console.error('hr-employees (dev) error:', error)
           res.statusCode = 500
-          res.end(JSON.stringify({ ok: false, error: error?.message || 'Failed to verify login.' }))
+          res.end(JSON.stringify({ error: 'Failed to fetch employees.' }))
         }
       })
     },
   }
 }
 
+function firestoreDevApi() {
+  return {
+    name: 'firestore-dev-api',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        if (req.method !== 'POST' || req.url !== '/api/firestore') {
+          return next()
+        }
+
+        let rawBody = ''
+        req.on('data', (chunk) => { rawBody += chunk })
+
+        req.on('end', async () => {
+          res.setHeader('Content-Type', 'application/json')
+          try {
+            const body = rawBody ? JSON.parse(rawBody) : {}
+            const env = loadEnv(server.config.mode, process.cwd(), '')
+            const result = await handleFirestoreRequest(body, env)
+            res.statusCode = 200
+            res.end(JSON.stringify(result))
+          } catch (error) {
+            console.error('firestore (dev) error:', error)
+            res.statusCode = error.statusCode || 500
+            res.end(JSON.stringify({ error: error.message || 'Firestore request failed.' }))
+          }
+        })
+      })
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react(), allocationEmailDevApi(), verifyLoginDevApi()],
+  plugins: [react(), allocationEmailDevApi(), whatsappDevApi(), hrEmployeesDevApi(), firestoreDevApi()],
   optimizeDeps: {
     include: ['react-window'],
   },

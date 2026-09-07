@@ -13,17 +13,73 @@ import { Chart } from 'react-google-charts';
 import DatePicker from 'react-datepicker';
 import 'react-datepicker/dist/react-datepicker.css';
 import DualRangeSlider from '../components/DualRangeSlider';
+import SkeletonLoader from '../components/SkeletonLoader';
+import MultiSelectDropdown from '../components/MultiSelectDropdown';
 import { parseMemberDate } from '../utils/memberFields';
+
+const PIE_CHART_OPTIONS = {
+  responsive: true,
+  maintainAspectRatio: false,
+  plugins: {
+    legend: { position: 'right', labels: { font: { size: 14 } } },
+    tooltip: {
+      callbacks: {
+        label: (context) => {
+          const value = context.raw || 0;
+          const total = context.dataset.data.reduce((a, b) => a + b, 0);
+          const percentage = total ? ((value / total) * 100).toFixed(1) + '%' : '0%';
+          return `${context.label}: ${value} (${percentage})`;
+        },
+      },
+    },
+    datalabels: {
+      color: '#fff',
+      font: { weight: 'bold', size: 16 },
+      formatter: (value, context) => {
+        const total = context.dataset.data.reduce((a, b) => a + b, 0);
+        const percentage = Math.round((value / total) * 100);
+        return percentage >= 8 ? `${percentage}%` : '';
+      },
+    },
+  },
+};
+
+const BAR_CHART_OPTIONS = {
+  responsive: true,
+  maintainAspectRatio: false,
+  plugins: {
+    legend: { display: false },
+    tooltip: {
+      callbacks: {
+        label: (context) => `${context.label}: ${context.raw} members`,
+      },
+    },
+    datalabels: {
+      color: '#000',
+      anchor: 'end',
+      align: 'top',
+      font: { weight: 'bold', size: 13 },
+      formatter: (value) => (value > 0 ? value : ''),
+    },
+  },
+  scales: {
+    y: { beginAtZero: true, ticks: { stepSize: 1 } },
+    x: { ticks: { maxRotation: 45, minRotation: 45, autoSkip: false } },
+  },
+  layout: { padding: { top: 30 } },
+};
+
+const CHART_DATALABELS_PLUGINS = [ChartDataLabels];
 
 export default function DashboardPage({ memberRecords = [], membersLoading = false }) {
   const [members, setMembers] = useState(memberRecords);
   const [loading, setLoading] = useState(membersLoading);
 
-  const [organizationFilter, setOrganizationFilter] = useState('All');
-  const [serviceFilter, setServiceFilter] = useState('All');
-  const [rankFilter, setRankFilter] = useState('All');
-  const [stateFilter, setStateFilter] = useState('All');
-  const [cityFilter, setCityFilter] = useState('All');
+  const [categoryFilter, setCategoryFilter] = useState([]);
+  const [serviceFilter, setServiceFilter] = useState([]);
+  const [rankFilter, setRankFilter] = useState([]);
+  const [stateFilter, setStateFilter] = useState([]);
+  const [cityFilter, setCityFilter] = useState([]);
   const [retirementFilter, setRetirementFilter] = useState('All');
   const [ageRange, setAgeRange] = useState([0, 100]);
   const [registrationDateFrom, setRegistrationDateFrom] = useState('');
@@ -56,51 +112,48 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
 
   // Filter options logic (unchanged) ────────────────────────────────────────────────
   const filterOptions = useMemo(() => {
-    const organizations = ['All', ...new Set(members.map((m) => m.organization).filter(Boolean))].sort();
-    const states = ['All', ...new Set(members.map((m) => m.state).filter(Boolean))].sort();
+    const categories = [...new Set(members.map((m) => m.category).filter(Boolean))].sort();
+    const states = [...new Set(members.map((m) => m.state).filter(Boolean))].sort();
 
-    return { organizations, states };
+    return { categories, states };
   }, [members]);
 
   const availableServices = useMemo(() => {
     let filtered = members;
-    if (organizationFilter !== 'All') {
-      filtered = filtered.filter((m) => m.organization === organizationFilter);
+    if (categoryFilter.length) {
+      filtered = filtered.filter((m) => categoryFilter.includes(m.category));
     }
     const serviceCounts = filtered.reduce((acc, m) => {
       const s = m.service;
       if (s) acc[s] = (acc[s] || 0) + 1;
       return acc;
     }, {});
-    const topServices = Object.keys(serviceCounts)
+    return Object.keys(serviceCounts)
       .sort((a, b) => serviceCounts[b] - serviceCounts[a])
       .slice(0, 30);
-    return ['All', ...topServices];
-  }, [members, organizationFilter]);
+  }, [members, categoryFilter]);
 
   const availableRanks = useMemo(() => {
     let filtered = members;
-    if (organizationFilter !== 'All') filtered = filtered.filter((m) => m.organization === organizationFilter);
-    if (serviceFilter !== 'All') filtered = filtered.filter((m) => m.service === serviceFilter);
+    if (categoryFilter.length) filtered = filtered.filter((m) => categoryFilter.includes(m.category));
+    if (serviceFilter.length) filtered = filtered.filter((m) => serviceFilter.includes(m.service));
 
     const rankCounts = filtered.reduce((acc, m) => {
       const r = m.rank;
       if (r) acc[r] = (acc[r] || 0) + 1;
       return acc;
     }, {});
-    const topRanks = Object.keys(rankCounts)
+    return Object.keys(rankCounts)
       .sort((a, b) => rankCounts[b] - rankCounts[a])
       .slice(0, 25);
-    return ['All', ...topRanks];
-  }, [members, organizationFilter, serviceFilter]);
+  }, [members, categoryFilter, serviceFilter]);
 
   const availableCities = useMemo(() => {
     let filtered = members;
-    if (stateFilter !== 'All') {
-      filtered = filtered.filter((m) => m.state === stateFilter);
+    if (stateFilter.length) {
+      filtered = filtered.filter((m) => stateFilter.includes(m.state));
     }
-    const cities = [...new Set(filtered.map((m) => m.city).filter(Boolean))].sort();
-    return ['All', ...cities];
+    return [...new Set(filtered.map((m) => m.city).filter(Boolean))].sort();
   }, [members, stateFilter]);
 
   const ageBounds = useMemo(() => {
@@ -111,9 +164,9 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     return { min, max };
   }, [members]);
 
-  useEffect(() => { setServiceFilter('All'); }, [organizationFilter]);
-  useEffect(() => { setRankFilter('All'); }, [serviceFilter, organizationFilter]);
-  useEffect(() => { setCityFilter('All'); }, [stateFilter]);
+  useEffect(() => { setServiceFilter([]); }, [categoryFilter]);
+  useEffect(() => { setRankFilter([]); }, [serviceFilter, categoryFilter]);
+  useEffect(() => { setCityFilter([]); }, [stateFilter]);
   useEffect(() => { setAgeRange([ageBounds.min, ageBounds.max]); }, [ageBounds.min, ageBounds.max]);
 
   const parseDateBoundary = (value, endOfDay = false) => {
@@ -125,11 +178,11 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
   // Pass 1: filter by everything EXCEPT date range (used by registration analytics)
   const filteredMembersNoDateRange = useMemo(() => {
     return members.filter((member) => {
-      if (organizationFilter !== 'All' && member.organization !== organizationFilter) return false;
-      if (serviceFilter !== 'All' && member.service !== serviceFilter) return false;
-      if (rankFilter !== 'All' && member.rank !== rankFilter) return false;
-      if (stateFilter !== 'All' && member.state !== stateFilter) return false;
-      if (cityFilter !== 'All' && member.city !== cityFilter) return false;
+      if (categoryFilter.length && !categoryFilter.includes(member.category)) return false;
+      if (serviceFilter.length && !serviceFilter.includes(member.service)) return false;
+      if (rankFilter.length && !rankFilter.includes(member.rank)) return false;
+      if (stateFilter.length && !stateFilter.includes(member.state)) return false;
+      if (cityFilter.length && !cityFilter.includes(member.city)) return false;
       if (retirementFilter !== 'All' && member.retirement_status !== retirementFilter) return false;
       const age = member.age_years;
       const ageFilterActive = ageRange[0] > ageBounds.min || ageRange[1] < ageBounds.max;
@@ -140,7 +193,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
       return true;
     });
   }, [
-    members, organizationFilter, serviceFilter, rankFilter,
+    members, categoryFilter, serviceFilter, rankFilter,
     stateFilter, cityFilter, retirementFilter, ageRange, ageBounds.min, ageBounds.max,
   ]);
 
@@ -149,13 +202,29 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     const fromBoundary = parseDateBoundary(registrationDateFrom, false);
     const toBoundary = parseDateBoundary(registrationDateTo, true);
     if (!fromBoundary && !toBoundary) return filteredMembersNoDateRange;
-    return filteredMembersNoDateRange.filter((member) => {
+
+    const excluded = [];
+    const result = filteredMembersNoDateRange.filter((member) => {
       const registrationDate = member.__registrationDate || parseMemberDate(member.registration_date);
-      if (!registrationDate) return false;
-      if (fromBoundary && registrationDate < fromBoundary) return false;
-      if (toBoundary && registrationDate > toBoundary) return false;
+      if (!registrationDate) {
+        excluded.push({ member_id: member.member_id, full_name: member.full_name, registration_date: member.registration_date, reason: 'missing/unparseable date' });
+        return false;
+      }
+      if (fromBoundary && registrationDate < fromBoundary) {
+        excluded.push({ member_id: member.member_id, full_name: member.full_name, registration_date: member.registration_date, reason: 'before From Date' });
+        return false;
+      }
+      if (toBoundary && registrationDate > toBoundary) {
+        excluded.push({ member_id: member.member_id, full_name: member.full_name, registration_date: member.registration_date, reason: 'after To Date' });
+        return false;
+      }
       return true;
     });
+
+    if (excluded.length) {
+      console.warn(`[Dashboard] Date filter excluded ${excluded.length} member(s) — open this list to see why:`, excluded);
+    }
+    return result;
   }, [filteredMembersNoDateRange, registrationDateFrom, registrationDateTo]);
 
 
@@ -165,7 +234,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
 
     const total = filteredMembers.length;
     const genderCounts = {};
-    const organizationCounts = {};
+    const categoryCounts = {};
     const serviceCounts = {};
     const rankCounts = {};
     const stateCounts = {};
@@ -176,7 +245,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
       if (rawGender === 'male' || rawGender === 'm') genderCounts.Male = (genderCounts.Male || 0) + 1;
       else if (rawGender === 'female' || rawGender === 'f') genderCounts.Female = (genderCounts.Female || 0) + 1;
 
-      if (member.organization) organizationCounts[member.organization] = (organizationCounts[member.organization] || 0) + 1;
+      if (member.category) categoryCounts[member.category] = (categoryCounts[member.category] || 0) + 1;
       if (member.service) serviceCounts[member.service.trim()] = (serviceCounts[member.service.trim()] || 0) + 1;
       if (member.rank) rankCounts[member.rank] = (rankCounts[member.rank] || 0) + 1;
       if (member.state) stateCounts[member.state.trim()] = (stateCounts[member.state.trim()] || 0) + 1;
@@ -194,13 +263,21 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     return {
       total,
       genderCounts,
-      organizationCounts: sortCountsDesc(organizationCounts),
+      categoryCounts: sortCountsDesc(categoryCounts),
       serviceCounts: sortCountsDesc(serviceCounts),
       rankCounts: sortCountsDesc(rankCounts, 15),
       stateCounts: sortCountsDesc(stateCounts),
       avgExp,
     };
   }, [filteredMembers, loading]);
+
+  // react-google-charts treats any new `data` array reference as new data and
+  // does a full SVG re-render of the India map, so this needs to be memoized
+  // rather than built inline in JSX on every render.
+  const geoChartData = useMemo(() => {
+    if (!analytics) return [['State', 'Members']];
+    return [['State', 'Members'], ...Object.entries(analytics.stateCounts)];
+  }, [analytics]);
 
   const registrationAnalytics = useMemo(() => {
     if (loading || !filteredMembersNoDateRange.length) return null;
@@ -237,11 +314,11 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
   const hasData = Boolean(analytics);
 
   const clearAllFilters = () => {
-    setOrganizationFilter('All');
-    setServiceFilter('All');
-    setRankFilter('All');
-    setStateFilter('All');
-    setCityFilter('All');
+    setCategoryFilter([]);
+    setServiceFilter([]);
+    setRankFilter([]);
+    setStateFilter([]);
+    setCityFilter([]);
     setRetirementFilter('All');
     setAgeRange([ageBounds.min, ageBounds.max]);
     setRegistrationDateFrom('');
@@ -264,101 +341,31 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     }],
   });
 
-  const pieOptions = {
-    responsive: true,
-    maintainAspectRatio: false,
-    plugins: {
-      legend: { position: 'right', labels: { font: { size: 14 } } },
-      tooltip: {
-        callbacks: {
-          label: (context) => {
-            const value = context.raw || 0;
-            const total = context.dataset.data.reduce((a, b) => a + b, 0);
-            const percentage = total ? ((value / total) * 100).toFixed(1) + '%' : '0%';
-            return `${context.label}: ${value} (${percentage})`;
-          },
-        },
-      },
-      datalabels: {
-        color: '#fff',
-        font: { weight: 'bold', size: 16 },
-        formatter: (value, context) => {
-          const total = context.dataset.data.reduce((a, b) => a + b, 0);
-          const percentage = Math.round((value / total) * 100);
-          return percentage >= 8 ? `${percentage}%` : '';
-        },
-      },
-    },
-  };
+  const genderChartData = useMemo(() => (analytics ? createChartData(analytics.genderCounts) : null), [analytics]);
+  const categoryChartData = useMemo(() => (analytics ? createChartData(analytics.categoryCounts) : null), [analytics]);
+  const serviceChartData = useMemo(() => (analytics ? createChartData(analytics.serviceCounts) : null), [analytics]);
+  const rankChartData = useMemo(() => (analytics ? createChartData(analytics.rankCounts) : null), [analytics]);
+  const registrationChartData = useMemo(
+    () =>
+      createChartData({
+        Today: registrationAnalytics?.registeredToday ?? 0,
+        'Last 7 Days': registrationAnalytics?.registeredWeek ?? 0,
+        'This Month': registrationAnalytics?.registeredMonth ?? 0,
+        'Last 3 Months': registrationAnalytics?.registered3Months ?? 0,
+      }),
+    [registrationAnalytics]
+  );
 
-  const barOptions = {
-    responsive: true,
-    maintainAspectRatio: false,
-    plugins: {
-      legend: { display: false },
-      tooltip: {
-        callbacks: {
-          label: (context) => `${context.label}: ${context.raw} members`,
-        },
-      },
-      datalabels: {
-        color: '#000',
-        anchor: 'end',
-        align: 'top',
-        font: { weight: 'bold', size: 13 },
-        formatter: (value) => (value > 0 ? value : ''),
-      },
-    },
-    scales: {
-      y: { beginAtZero: true, ticks: { stepSize: 1 } },
-      x: { ticks: { maxRotation: 45, minRotation: 45, autoSkip: false } },
-    },
-    layout: { padding: { top: 30 } },
-  };
+  const pieOptions = PIE_CHART_OPTIONS;
+  const barOptions = BAR_CHART_OPTIONS;
 
   if (loading) {
-    return (
-      <div style={{ minHeight: "100vh", width: "100%", padding: "20px", boxSizing: "border-box" }}>
-        <div style={{
-          width: "100%",
-          flex: "1 1 auto",
-          minHeight: "calc(100vh - 124px)",
-          background: "linear-gradient(180deg, #ffffff 0%, #f8fafc 100%)",
-          borderRadius: "24px",
-          boxShadow: "0 18px 40px rgba(15, 23, 42, 0.08)",
-          border: "1px solid rgba(148, 163, 184, 0.18)",
-          padding: "24px",
-          display: "flex",
-          flexDirection: "column",
-          justifyContent: "flex-start",
-          alignItems: "stretch",
-          gap: "16px",
-          boxSizing: "border-box",
-        }}>
-          <div style={{
-            height: "70px",
-            borderRadius: "18px",
-            background: "linear-gradient(90deg, #e2e8f0 0%, #f8fafc 50%, #e2e8f0 100%)",
-          }} />
-          <div style={{ color: "#475569", fontWeight: 600, fontSize: "18px", textAlign: "center" }}>Loading Dashboard ...</div>
-          <div style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "16px" }}>
-            {Array.from({ length: 4 }).map((_, index) => (
-              <div key={index} style={{ height: "128px", borderRadius: "18px", background: "#eef2f7" }} />
-            ))}
-          </div>
-          <div style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "16px" }}>
-            {Array.from({ length: 4 }).map((_, index) => (
-              <div key={index} style={{ minHeight: "260px", borderRadius: "18px", background: "#eef2f7" }} />
-            ))}
-          </div>
-        </div>
-      </div>
-    );
+    return <SkeletonLoader rows={8} fullPage label="Loading Dashboard…" />;
   }
 
   return (
     <>
-      <style jsx>{`
+      <style>{`
         .dashboard-container {
           width: 100%;
           min-height: 100vh;
@@ -794,60 +801,45 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
             </button>
           </div>
           <div className="filter-controls">
-            <div className="filter-group filter-span-2">
-              <label>Category</label>
-              <select value={organizationFilter} onChange={(e) => setOrganizationFilter(e.target.value)}>
-                {filterOptions.organizations.map((organization) => (
-                  <option key={organization} value={organization}>
-                    {organization}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <MultiSelectDropdown
+              className="filter-span-2"
+              label="Category"
+              options={filterOptions.categories}
+              selected={categoryFilter}
+              onChange={setCategoryFilter}
+            />
 
-            <div className="filter-group filter-span-2">
-              <label>Service</label>
-              <select value={serviceFilter} onChange={(e) => setServiceFilter(e.target.value)}>
-                {availableServices.map((srv) => (
-                  <option key={srv} value={srv}>
-                    {srv}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <MultiSelectDropdown
+              className="filter-span-2"
+              label="Service"
+              options={availableServices}
+              selected={serviceFilter}
+              onChange={setServiceFilter}
+            />
 
-            <div className="filter-group filter-span-2">
-              <label>Rank</label>
-              <select value={rankFilter} onChange={(e) => setRankFilter(e.target.value)}>
-                {availableRanks.map((rank) => (
-                  <option key={rank} value={rank}>
-                    {rank}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <MultiSelectDropdown
+              className="filter-span-2"
+              label="Rank"
+              options={availableRanks}
+              selected={rankFilter}
+              onChange={setRankFilter}
+            />
 
-            <div className="filter-group filter-span-2">
-              <label>State</label>
-              <select value={stateFilter} onChange={(e) => setStateFilter(e.target.value)}>
-                {filterOptions.states.map((state) => (
-                  <option key={state} value={state}>
-                    {state}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <MultiSelectDropdown
+              className="filter-span-2"
+              label="State"
+              options={filterOptions.states}
+              selected={stateFilter}
+              onChange={setStateFilter}
+            />
 
-            <div className="filter-group filter-span-2">
-              <label>City</label>
-              <select value={cityFilter} onChange={(e) => setCityFilter(e.target.value)}>
-                {availableCities.map((city) => (
-                  <option key={city} value={city}>
-                    {city}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <MultiSelectDropdown
+              className="filter-span-2"
+              label="City"
+              options={availableCities}
+              selected={cityFilter}
+              onChange={setCityFilter}
+            />
 
             <div className="filter-group filter-span-2">
               <label>Retirement Status</label>
@@ -868,7 +860,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
                   <DatePicker
                     selected={toDatePickerValue(registrationDateFrom)}
                     onChange={(date) => setRegistrationDateFrom(toDateInputValue(date))}
-                    dateFormat="dd-MM-yyyy"
+                    dateFormat="dd MMM yyyy"
                     placeholderText="Select date"
                     className="date-picker-input"
                     wrapperClassName="date-picker-wrapper"
@@ -882,7 +874,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
                   <DatePicker
                     selected={toDatePickerValue(registrationDateTo)}
                     onChange={(date) => setRegistrationDateTo(toDateInputValue(date))}
-                    dateFormat="dd-MM-yyyy"
+                    dateFormat="dd MMM yyyy"
                     placeholderText="Select date"
                     className="date-picker-input"
                     wrapperClassName="date-picker-wrapper"
@@ -948,28 +940,28 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
               <div className="chart-card">
                 <h3>Gender Wise Distribution</h3>
                 <div className="chart-container">
-                  <Pie data={createChartData(analytics.genderCounts)} options={pieOptions} plugins={[ChartDataLabels]} />
+                  <Pie data={genderChartData} options={pieOptions} plugins={CHART_DATALABELS_PLUGINS} />
                 </div>
               </div>
 
               <div className="chart-card">
                 <h3>Category Wise Distribution</h3>
                 <div className="chart-container">
-                  <Bar data={createChartData(analytics.organizationCounts)} options={barOptions} plugins={[ChartDataLabels]} />
+                  <Bar data={categoryChartData} options={barOptions} plugins={CHART_DATALABELS_PLUGINS} />
                 </div>
               </div>
 
               <div className="chart-card">
                 <h3>Service Wise Distribution</h3>
                 <div className="chart-container">
-                  <Bar data={createChartData(analytics.serviceCounts)} options={barOptions} plugins={[ChartDataLabels]} />
+                  <Bar data={serviceChartData} options={barOptions} plugins={CHART_DATALABELS_PLUGINS} />
                 </div>
               </div>
 
               <div className="chart-card">
                 <h3>Ranks Wise Distribution</h3>
                 <div className="chart-container">
-                  <Bar data={createChartData(analytics.rankCounts)} options={barOptions} plugins={[ChartDataLabels]} />
+                  <Bar data={rankChartData} options={barOptions} plugins={CHART_DATALABELS_PLUGINS} />
                 </div>
               </div>
 
@@ -977,14 +969,9 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
                 <h3>Registration Trends</h3>
                 <div className="chart-container">
                   <Bar
-                    data={createChartData({
-                      Today: registrationAnalytics?.registeredToday ?? 0,
-                      'Last 7 Days': registrationAnalytics?.registeredWeek ?? 0,
-                      'This Month': registrationAnalytics?.registeredMonth ?? 0,
-                      'Last 3 Months': registrationAnalytics?.registered3Months ?? 0,
-                    })}
+                    data={registrationChartData}
                     options={barOptions}
-                    plugins={[ChartDataLabels]}
+                    plugins={CHART_DATALABELS_PLUGINS}
                   />
                 </div>
               </div>
@@ -994,7 +981,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
                 <div className="chart-container geo">
                   <Chart
                     chartType="GeoChart"
-                    data={[['State', 'Members'], ...Object.entries(analytics.stateCounts).map(([state, count]) => [state, count])]}
+                    data={geoChartData}
                     options={{
                       region: 'IN',
                       resolution: 'provinces',

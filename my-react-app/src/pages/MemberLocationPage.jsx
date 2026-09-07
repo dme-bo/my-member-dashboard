@@ -1,8 +1,7 @@
 ﻿import { useEffect, useMemo, useRef, useState } from "react";
-import { collection, documentId, getDocs, limit, orderBy, query, startAfter } from "firebase/firestore";
-import { FaMapMarkedAlt, FaSpinner, FaDirections, FaTimes, FaPhoneAlt, FaEnvelope, FaMapPin } from "react-icons/fa";
-import { db } from "../firebase";
+import { FaMapMarkedAlt, FaDirections, FaTimes, FaPhoneAlt, FaEnvelope, FaMapPin } from "react-icons/fa";
 import { getMemberName, getMemberPhone, getMemberEmail, parseMemberLatLong, pickMemberText } from "../utils/memberFields";
+import SkeletonLoader from "../components/SkeletonLoader";
 
 const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY;
 const GOOGLE_MAPS_SCRIPT_ID = "google-maps-js";
@@ -313,9 +312,7 @@ const extractGeocodedCity = (result) => {
   return "";
 };
 
-export default function MemberLocationPage() {
-  const [members, setMembers] = useState([]);
-  const [totalUsersCount, setTotalUsersCount] = useState(0);
+export default function MemberLocationPage({ memberRecords = [] }) {
   const [mapLoading, setMapLoading] = useState(true);
   const [mapError, setMapError] = useState("");
   const [mapReady, setMapReady] = useState(false);
@@ -332,57 +329,34 @@ export default function MemberLocationPage() {
   const renderFrameRef = useRef(null);
   const resizeObserverRef = useRef(null);
 
+  // Members already come fully normalized (including location_point) from the
+  // shared fetch in App.jsx's Layout — reuse it instead of re-fetching the same
+  // ~15k-doc "users" collection a second time just for this page.
+  const members = useMemo(() => {
+    if (!Array.isArray(memberRecords)) return [];
+    return memberRecords
+      .map((raw) => {
+        const location_point = raw.location_point || parseMemberLatLong(raw);
+        if (!location_point) return null;
+
+        return {
+          id: raw.id,
+          name: getMemberName(raw),
+          phone: getMemberPhone(raw),
+          email: getMemberEmail(raw),
+          city: pickMemberText(raw, ["city", "City"]),
+          state: pickMemberText(raw, ["state", "State"]),
+          category: pickMemberText(raw, ["category", "Category", "organization", "Organization"]),
+          location_point,
+        };
+      })
+      .filter(Boolean);
+  }, [memberRecords]);
+
+  const totalUsersCount = memberRecords.length;
+
   useEffect(() => {
     let cancelled = false;
-
-    const loadData = async () => {
-      try {
-        const rows = [];
-        let totalCount = 0;
-        let lastDoc = null;
-        const pageSize = 500;
-
-        while (!cancelled) {
-          const baseQuery = query(collection(db, "users"), orderBy(documentId()), limit(pageSize));
-          const pageQuery = lastDoc ? query(collection(db, "users"), orderBy(documentId()), startAfter(lastDoc), limit(pageSize)) : baseQuery;
-          const snapshot = await getDocs(pageQuery);
-          if (cancelled) return;
-          totalCount += snapshot.docs.length;
-
-          const chunk = snapshot.docs
-            .map((doc) => {
-              const raw = doc.data();
-              const location_point = parseMemberLatLong(raw);
-              if (!location_point) return null;
-
-              return {
-                id: doc.id,
-                name: getMemberName(raw),
-                phone: getMemberPhone(raw),
-                email: getMemberEmail(raw),
-                city: pickMemberText(raw, ["city", "City"]),
-                state: pickMemberText(raw, ["state", "State"]),
-                organization: pickMemberText(raw, ["organization", "Organization", "category", "Category"]),
-                location_point,
-              };
-            })
-            .filter(Boolean);
-
-          rows.push(...chunk);
-          setMembers([...rows]);
-
-          if (snapshot.docs.length < pageSize) break;
-          lastDoc = snapshot.docs[snapshot.docs.length - 1];
-        }
-
-        if (!cancelled) {
-          setTotalUsersCount(totalCount);
-        }
-      } catch (error) {
-        console.error("Error loading members for map:", error);
-        if (!cancelled) setMapError("Unable to load member data.");
-      }
-    };
 
     const initMap = async () => {
       if (!GOOGLE_MAPS_API_KEY) {
@@ -430,7 +404,6 @@ export default function MemberLocationPage() {
       }
     };
 
-    loadData();
     initMap();
 
     return () => {
@@ -556,12 +529,25 @@ export default function MemberLocationPage() {
       clearMarkers();
 
       const zoom = Math.max(map.getZoom() || 5, 3);
+
+      // Below STATE_CLUSTER_ZOOM the whole country is roughly in view, so bounds
+      // filtering wouldn't drop anything — skip it there. At higher zoom levels
+      // only a small region is on screen; without this, buildClusters/buildMemberMarkers
+      // would iterate and create markers for the entire nationwide dataset even though
+      // almost all of them are off-screen and invisible.
+      const viewBounds = zoom >= STATE_CLUSTER_ZOOM ? map.getBounds() : null;
+      const membersInView = viewBounds
+        ? filteredMembersForMap.filter((member) =>
+            viewBounds.contains(new google.maps.LatLng(member.location_point.lat, member.location_point.lng))
+          )
+        : filteredMembersForMap;
+
       const rawClusters =
         zoom < STATE_CLUSTER_ZOOM
           ? buildStateClusters(filteredMembersForMap)
           : zoom < MEMBER_CLUSTER_ZOOM
-            ? buildClusters(filteredMembersForMap, zoom)
-            : buildMemberMarkers(filteredMembersForMap);
+            ? buildClusters(membersInView, zoom)
+            : buildMemberMarkers(membersInView);
       const clusters = zoom < MEMBER_CLUSTER_ZOOM ? mergeCloseClusters(rawClusters, zoom) : rawClusters;
       const bounds = new google.maps.LatLngBounds();
 
@@ -1245,6 +1231,7 @@ export default function MemberLocationPage() {
                       }
                     }}
                   placeholder="Search a place on the map..."
+                  aria-label="Search a place on the map"
                 />
                   <button
                     type="button"
@@ -1312,7 +1299,7 @@ export default function MemberLocationPage() {
                   </div>
                   <div className="member-name-block">
                     <h3>{getMemberName(selectedMember)}</h3>
-                    <p>{selectedMember.organization || "Member"}</p>
+                    <p>{selectedMember.category || "Member"}</p>
                   </div>
                 </div>
                 <button type="button" className="member-contact-close" onClick={() => setSelectedMember(null)} aria-label="Close member card">
@@ -1392,7 +1379,7 @@ export default function MemberLocationPage() {
                       <span>
                         {member.city || "-"}
                         {member.state ? `, ${member.state}` : ""}
-                        {member.organization ? ` • ${member.organization}` : ""}
+                        {member.category ? ` • ${member.category}` : ""}
                       </span>
                     </div>
                   </button>
@@ -1406,7 +1393,7 @@ export default function MemberLocationPage() {
               <div>
                 <h3>No locations found</h3>
                 <p>
-                  Try a different city, state, name, or organization. The map only shows members that match your search.
+                  Try a different city, state, name, or category. The map only shows members that match your search.
                 </p>
               </div>
             </div>
@@ -1414,40 +1401,8 @@ export default function MemberLocationPage() {
 
         {mapLoading && !mapError && (
             <div className="loading-card">
-              <div className="loading-inner">
-                <div style={{ display: "flex", alignItems: "center", gap: "12px", width: "100%" }}>
-                  <FaSpinner size={38} color="#2563eb" style={{ animation: "spin 1s linear infinite", flex: "0 0 auto" }} />
-                  <div style={{ flex: "1 1 auto" }}>
-                    <div style={{
-                      height: "18px",
-                      width: "42%",
-                      marginBottom: "10px",
-                      borderRadius: "999px",
-                      background: "#dbeafe",
-                    }} />
-                    <div style={{
-                      height: "12px",
-                      width: "78%",
-                      marginBottom: "8px",
-                      borderRadius: "999px",
-                      background: "#e2e8f0",
-                    }} />
-                    <div style={{
-                      height: "12px",
-                      width: "64%",
-                      borderRadius: "999px",
-                      background: "#eef2f7",
-                    }} />
-                  </div>
-                </div>
-                <div style={{
-                  width: "100%",
-                  height: "min(58vh, 520px)",
-                  borderRadius: "20px",
-                  background: "linear-gradient(135deg, #eef2f7 0%, #f8fafc 45%, #e2e8f0 100%)",
-                  border: "1px solid rgba(148, 163, 184, 0.16)",
-                  boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.6)",
-                }} />
+              <div className="loading-inner" style={{ width: "min(420px, 100%)" }}>
+                <SkeletonLoader rows={5} label="Loading map…" />
               </div>
             </div>
           )}

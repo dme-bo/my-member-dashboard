@@ -16,18 +16,18 @@ import {
 import {
   collection,
   collectionGroup,
+  db,
   getDocs,
   query,
   onSnapshot,
   addDoc,
   serverTimestamp,
-  where,
   deleteDoc,
   doc,
-} from "firebase/firestore";
-import { db } from "../firebase";
+} from "../firestoreClient";
 import Papa from "papaparse";
-import { normalizeMemberRecord, getMemberOrganization } from "../utils/memberFields";
+import { normalizeMemberRecord, getMemberCategory } from "../utils/memberFields";
+import SkeletonLoader from "../components/SkeletonLoader";
 
 export default function RequirementsPage({ memberRecords: propMembers = [], membersLoading: propLoading = false }) {
   const [requirementsData, setRequirementsData] = useState([]);
@@ -62,14 +62,13 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   const [applicantCounts, setApplicantCounts] = useState({});
   const [selectedMemberIds, setSelectedMemberIds] = useState([]);
   const [selectedMember, setSelectedMember] = useState(null);
-  const [allocatedMembers, setAllocatedMembers] = useState([]);
 
   // Member filters
   const [memberSearchTerm, setMemberSearchTerm] = useState("");
   const [genderFilter, setGenderFilter] = useState("");
   const [stateFilter, setStateFilter] = useState("");
   const [cityFilter, setCityFilter] = useState("");
-  const [organizationFilter, setOrganizationFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
   const [serviceFilter, setServiceFilter] = useState("");
   const [rankFilter, setRankFilter] = useState("");
   const [levelFilter, setLevelFilter] = useState("");
@@ -233,22 +232,14 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     return () => unsubscribe();
   }, []);
 
-  /* FETCH ALLOCATED MEMBERS FOR SELECTED REQ */
-  useEffect(() => {
-    if (!selectedReq) {
-      setAllocatedMembers([]);
-      return;
-    }
-    const allocQuery = query(collection(db, "allocations"), where("jobId", "==", selectedReq.id));
-    const unsubscribe = onSnapshot(allocQuery, (snapshot) => {
-      const alloc = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      }));
-      setAllocatedMembers(alloc);
-    });
-    return () => unsubscribe();
-  }, [selectedReq]);
+  /* ALLOCATED MEMBERS FOR SELECTED REQ — derived from allAllocations above,
+     which already polls every allocation. A second onSnapshot here just for
+     this subset duplicated that same full/filtered read every 10s for no new
+     data, so it's filtered client-side instead. */
+  const allocatedMembers = useMemo(() => {
+    if (!selectedReq) return [];
+    return allAllocations.filter((alloc) => alloc.jobId === selectedReq.id);
+  }, [allAllocations, selectedReq]);
 
   /* FETCH MEMBERS — use pre-loaded data from App.jsx if available, otherwise fetch own copy */
   useEffect(() => {
@@ -273,7 +264,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
           gender: doc.data().gender || "",
           state: doc.data().state || "",
           city: doc.data().city || "",
-          organization: doc.data().organization || doc.data().category || "",
+          category: doc.data().category || doc.data().organization || "",
           service: doc.data().service || "",
           rank: doc.data().rank || "",
           level: doc.data().level || "",
@@ -299,7 +290,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   /* UNIQUE FILTER VALUES */
   const uniqueStates = useMemo(() => [...new Set(members.map((m) => m.state).filter(Boolean))].sort(), [members]);
   const uniqueCities = useMemo(() => [...new Set(members.map((m) => m.city).filter(Boolean))].sort(), [members]);
-  const uniqueOrganizations = useMemo(() => [...new Set(members.map((m) => getMemberOrganization(m)).filter(Boolean))].sort(), [members]);
+  const uniqueCategories = useMemo(() => [...new Set(members.map((m) => getMemberCategory(m)).filter(Boolean))].sort(), [members]);
   const uniqueServices = useMemo(() => [...new Set(members.map((m) => m.service).filter(Boolean))].sort(), [members]);
   const uniqueRanks = useMemo(() => [...new Set(members.map((m) => m.rank).filter(Boolean))].sort(), [members]);
   const uniqueLevels = useMemo(() => [...new Set(members.map((m) => m.level).filter(Boolean))].sort(), [members]);
@@ -320,18 +311,18 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     if (genderFilter) filtered = filtered.filter((m) => m.gender?.toLowerCase() === genderFilter.toLowerCase());
     if (stateFilter) filtered = filtered.filter((m) => m.state === stateFilter);
     if (cityFilter) filtered = filtered.filter((m) => m.city === cityFilter);
-    if (organizationFilter) filtered = filtered.filter((m) => getMemberOrganization(m) === organizationFilter);
+    if (categoryFilter) filtered = filtered.filter((m) => getMemberCategory(m) === categoryFilter);
     if (serviceFilter) filtered = filtered.filter((m) => m.service === serviceFilter);
     if (rankFilter) filtered = filtered.filter((m) => m.rank === rankFilter);
     if (levelFilter) filtered = filtered.filter((m) => m.level === levelFilter);
 
     setFilteredMembers(filtered);
     setCurrentPage(1);
-  }, [memberSearchTerm, genderFilter, stateFilter, cityFilter, organizationFilter, serviceFilter, rankFilter, levelFilter, members]);
+  }, [memberSearchTerm, genderFilter, stateFilter, cityFilter, categoryFilter, serviceFilter, rankFilter, levelFilter, members]);
 
   /* FILTERED REQUIREMENTS (for table) */
   const filteredRequirements = useMemo(() => {
-    let list = requirementsData;
+    let list = requirementsData.filter((r) => r.status === "active");
     if (activeFilter === "All") return list;
     if (activeFilter === "Open") return list.filter((r) => r.status === "active");
     if (activeFilter === "Closed") return list.filter((r) => r.status === "completed");
@@ -520,7 +511,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
         lines.push(`- Designation: ${member?.designation || "N/A"}`);
         lines.push(`- State: ${member?.state || "N/A"}`);
         lines.push(`- City: ${member?.city || "N/A"}`);
-        lines.push(`- Organization: ${member?.organization || "N/A"}`);
+        lines.push(`- Category: ${member?.category || "N/A"}`);
         lines.push("");
       });
     }
@@ -572,11 +563,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   };
 
   if (loading) {
-    return (
-      <div style={{ height: "100vh", width: "87vw", padding: "60px", textAlign: "center", fontSize: "18px" }}>
-        Loading Requirements...
-      </div>
-    );
+    return <SkeletonLoader rows={6} fullPage label="Loading Requirements…" />;
   }
 
   if (error) {
@@ -1128,7 +1115,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                     setGenderFilter("");
                     setStateFilter("");
                     setCityFilter("");
-                    setOrganizationFilter("");
+                    setCategoryFilter("");
                     setServiceFilter("");
                     setRankFilter("");
                     setLevelFilter("");
@@ -1407,7 +1394,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                       setGenderFilter("");
                       setStateFilter("");
                       setCityFilter("");
-                      setOrganizationFilter("");
+                      setCategoryFilter("");
                       setServiceFilter("");
                       setRankFilter("");
                       setLevelFilter("");
@@ -1482,14 +1469,14 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                   </datalist>
 
                   <input
-                    list="organizations-list"
-                    value={organizationFilter}
-                    onChange={(e) => setOrganizationFilter(e.target.value)}
+                    list="categories-list"
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
                     placeholder="Category"
                     style={{ padding: "14px", borderRadius: "12px", border: "2px solid #d1d5db", fontSize: "15px" }}
                   />
-                  <datalist id="organizations-list">
-                    {uniqueOrganizations.map((o) => (
+                  <datalist id="categories-list">
+                    {uniqueCategories.map((o) => (
                       <option key={o} value={o} />
                     ))}
                   </datalist>
@@ -2132,7 +2119,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                 <strong style={{ color: "#1976d2" }}>State:</strong> {selectedMember.state || "—"}
               </div>
               <div style={{ backgroundColor: "#f9fafb", padding: "16px", borderRadius: "12px" }}>
-                <strong style={{ color: "#1976d2" }}>Category:</strong> {getMemberOrganization(selectedMember) || "—"}
+                <strong style={{ color: "#1976d2" }}>Category:</strong> {getMemberCategory(selectedMember) || "—"}
               </div>
               <div style={{ backgroundColor: "#f9fafb", padding: "16px", borderRadius: "12px" }}>
                 <strong style={{ color: "#1976d2" }}>Service:</strong> {selectedMember.service || "—"}
@@ -2225,10 +2212,10 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
               {(() => {
                 const list =
                   statsModalType === "total"
-                    ? requirementsData
+                    ? filteredStatsRequirements
                     : statsModalType === "active"
-                    ? requirementsData.filter((r) => r.status === "active")
-                    : requirementsData.filter((r) => r.status === "completed");
+                    ? filteredStatsRequirements.filter((r) => r.status === "active")
+                    : filteredStatsRequirements.filter((r) => r.status === "completed");
 
                 return list.length === 0 ? (
                   <p style={{ textAlign: "center", color: "#888", fontSize: "16px" }}>No requirements found.</p>
@@ -2313,10 +2300,8 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
               {/* Left: Applicant list */}
               <div style={{ width: selectedApplicant ? "340px" : "100%", flexShrink: 0, borderRight: selectedApplicant ? "1px solid #e5e7eb" : "none", overflowY: "auto", background: "#f8fafc" }}>
                 {applicantsLoading ? (
-                  <div style={{ padding: "48px", textAlign: "center", color: "#64748b" }}>
-                    <div style={{ width: "32px", height: "32px", border: "3px solid #e3f2fd", borderTopColor: "#1976d2", borderRadius: "50%", animation: "spin 0.7s linear infinite", margin: "0 auto 12px" }} />
-                    <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-                    Loading applicants…
+                  <div style={{ padding: "24px" }}>
+                    <SkeletonLoader rows={4} compact label="Loading applicants…" />
                   </div>
                 ) : applicants.length === 0 ? (
                   <div style={{ padding: "48px", textAlign: "center", color: "#9ca3af" }}>

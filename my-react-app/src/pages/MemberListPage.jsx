@@ -1,17 +1,19 @@
 ﻿// src/pages/MemberListPage.jsx
-import React, { useState, useMemo, useEffect, useRef, useTransition } from "react";
+import React, { useState, useMemo, useEffect, useRef, useTransition, useCallback } from "react";
 import * as ReactWindow from "react-window";
 const List = ReactWindow.FixedSizeList;
-import { collection, doc, getDocs, updateDoc } from "firebase/firestore";
-import { db } from "../firebase";
+import { collection, collectionGroup, db, doc, getDocs, query, updateDoc } from "../firestoreClient";
 import DualRangeSlider from "../components/DualRangeSlider";
-import FilterSidebar from "../components/FilterSidebar";
+import MultiSelectDropdown from "../components/MultiSelectDropdown";
+import SkeletonLoader from "../components/SkeletonLoader";
 import * as XLSX from "xlsx"; // ← Required for Excel export
 import useDebouncedValue from "../hooks/useDebouncedValue";
+import DatePicker from "react-datepicker";
+import "react-datepicker/dist/react-datepicker.css";
 import {
   getMemberName,
   getMemberPhone,
-  getMemberOrganization,
+  getMemberCategory,
   getMemberEmail,
   getMemberService,
   getMemberRank,
@@ -20,10 +22,43 @@ import {
   getMemberEducation,
   getMemberExperience,
   parseMemberSkills,
+  parseMemberDate,
 } from "../utils/memberFields";
 
+const toDatePickerValue = (value) => {
+  if (!value) return null;
+  const parsed = new Date(`${value}T00:00:00`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+};
+
+const toDateInputValue = (date) => {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return "";
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+const parseDateBoundary = (value, endOfDay) => {
+  if (!value) return null;
+  const boundary = new Date(`${value}T${endOfDay ? "23:59:59.999" : "00:00:00"}`);
+  return Number.isNaN(boundary.getTime()) ? null : boundary;
+};
+
+// ─── Module-level cache for this page's supporting fetches ───────────────────
+// projectusersmaster, the full "interactions" collectionGroup, and "tags" are
+// each a full collection scan. React Router unmounts this page on navigation,
+// so without a cache every trip back to /memberlist re-ran all three from
+// scratch — the collectionGroup scan alone touches every user's interactions
+// subcollection. A short in-memory TTL cache lets same-session revisits reuse
+// the last result instead of re-paying that cost.
+const SUPPORTING_DATA_TTL_MS = 60_000;
+let projectLinksCache = null; // { timestamp, phoneToProjects, projectList }
+let ratedMembersCache = null; // { timestamp, ratedIds }
+let tagsCache = null; // { timestamp, tags }
+
 // ─── Virtual list constants ───────────────────────────────────────────────────
-const GRID_TEMPLATE = "1fr 130px 150px 130px 110px 120px 110px 170px";
+const GRID_TEMPLATE = "1fr 130px 150px 130px 110px 120px 110px 200px";
 const ROW_HEIGHT = 68;
 const COL_HEADERS = ["Name", "Mobile", "Category", "Service", "Rank", "State", "City", "Tags"];
 
@@ -39,10 +74,10 @@ const cellStyle = {
 };
 
 const VirtualRow = React.memo(({ index, style, data }) => {
-  const { items, onMemberClick, openTagModal, openRemoveTagConfirm } = data;
+  const { items, onMemberClick, openTagModal, openRemoveTagConfirm, openTagsPopover } = data;
   const member = items[index];
   const memberSkills = member.__skills || [];
-  const visibleTags = memberSkills.slice(0, 2);
+  const visibleTags = memberSkills.slice(0, 1);
 
   return (
     <div
@@ -61,19 +96,20 @@ const VirtualRow = React.memo(({ index, style, data }) => {
       <div style={{ ...cellStyle, fontWeight: 600, color: "#0f172a" }}>
         {member.__name || "—"}
       </div>
-      <div style={cellStyle}>{getMemberPhone(member) || "—"}</div>
-      <div style={cellStyle}>{getMemberOrganization(member) || "—"}</div>
-      <div style={cellStyle}>{getMemberService(member) || "—"}</div>
-      <div style={cellStyle}>{getMemberRank(member) || "—"}</div>
-      <div style={cellStyle}>{getMemberState(member) || "—"}</div>
-      <div style={cellStyle}>{getMemberCity(member) || "—"}</div>
+      <div style={cellStyle}>{member.phone_number || "—"}</div>
+      <div style={cellStyle}>{member.category || "—"}</div>
+      <div style={cellStyle}>{member.service || "—"}</div>
+      <div style={cellStyle}>{member.rank || "—"}</div>
+      <div style={cellStyle}>{member.state || "—"}</div>
+      <div style={cellStyle}>{member.city || "—"}</div>
       <div style={{ padding: "0 10px", display: "flex", flexWrap: "nowrap", gap: "4px", alignItems: "center", overflow: "hidden", height: "100%" }}>
         {visibleTags.map((tag) => (
           <span
             key={tag}
-            style={{ display: "inline-flex", alignItems: "center", gap: "3px", padding: "3px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569", fontSize: "11px", fontWeight: 600, flexShrink: 0 }}
+            title={tag}
+            style={{ display: "inline-flex", alignItems: "center", gap: "3px", maxWidth: "80px", padding: "3px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569", fontSize: "11px", fontWeight: 600, flexShrink: 1, minWidth: 0 }}
           >
-            {tag}
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{tag}</span>
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); openRemoveTagConfirm(member, tag); }}
@@ -83,8 +119,17 @@ const VirtualRow = React.memo(({ index, style, data }) => {
             </button>
           </span>
         ))}
-        {memberSkills.length > 2 && (
-          <span style={{ fontSize: "11px", color: "#1976d2", fontWeight: 700, flexShrink: 0 }}>+{memberSkills.length - 2}</span>
+        {memberSkills.length > 1 && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openTagsPopover(member, e.currentTarget.getBoundingClientRect());
+            }}
+            style={{ border: "none", background: "none", padding: 0, fontSize: "11px", color: "#1976d2", fontWeight: 700, cursor: "pointer", flexShrink: 0 }}
+          >
+            +{memberSkills.length - 1}
+          </button>
         )}
         <button
           type="button"
@@ -116,16 +161,17 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   const [currentPage, setCurrentPage] = useState(1);
   const [rowsPerPage, setRowsPerPage] = useState(500);
   const [isFilterOpen, setIsFilterOpen] = useState(false);
-  const [openDropdown, setOpenDropdown] = useState(null);
-  const [filterSearchTerms, setFilterSearchTerms] = useState({});
-  const filtersRef = useRef(null);
+  const tagsPopoverRef = useRef(null);
   const [, startTransition] = useTransition();
   const [retirementStatus, setRetirementStatus] = useState("All");
+  const [registrationDateFrom, setRegistrationDateFrom] = useState("");
+  const [registrationDateTo, setRegistrationDateTo] = useState("");
   const [ageRange, setAgeRange] = useState([0, 100]);
   const [tagModalMember, setTagModalMember] = useState(null);
   const [availableTags, setAvailableTags] = useState([]);
   const [availableProjects, setAvailableProjects] = useState([]);
   const [memberProjectsByPhone, setMemberProjectsByPhone] = useState({});
+  const [ratedMemberIds, setRatedMemberIds] = useState(() => new Set());
   const [selectedTags, setSelectedTags] = useState([]);
   const [tagSearchTerm, setTagSearchTerm] = useState("");
   const [tagPickerOpen, setTagPickerOpen] = useState(false);
@@ -133,23 +179,27 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   const [tagModalError, setTagModalError] = useState("");
   const [tagSuccessPopup, setTagSuccessPopup] = useState({ show: false, message: "", type: "success" });
   const [removeTagTarget, setRemoveTagTarget] = useState(null);
+  const [tagsPopover, setTagsPopover] = useState(null);
   const [loadProgress, setLoadProgress] = useState(0);
 
   const [sidebarFilters, setSidebarFilters] = useState({
-    Gender: "All",
-    Category: "All",
-    Service: "All",
-    Rank: "All",
-    Level: "All",
-    Trade: "All",
-    City: "All",
-    State: "All",
-    Education: "All",
-    Project: "All",
+    Gender: [],
+    Category: [],
+    Service: [],
+    Rank: [],
+    Level: [],
+    Trade: [],
+    City: [],
+    State: [],
+    Education: [],
+    Project: [],
     Status: "All",
     "Placement Status": "All",
-    Experience: "All",
-    Tags: "All",
+    Experience: [],
+    Tags: [],
+    "BO Tags": [],
+    "Is Rated?": [],
+    "Is Tagged?": [],
   });
 
   const debouncedSearchTerm = useDebouncedValue(searchTerm, 180);
@@ -184,6 +234,12 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   useEffect(() => {
     const loadProjectLinks = async () => {
       try {
+        if (projectLinksCache && Date.now() - projectLinksCache.timestamp < SUPPORTING_DATA_TTL_MS) {
+          setMemberProjectsByPhone(projectLinksCache.phoneToProjects);
+          setAvailableProjects(projectLinksCache.projectList);
+          return;
+        }
+
         const snapshot = await getDocs(collection(db, "projectusersmaster"));
         const phoneToProjects = {};
         const projectSet = new Set();
@@ -214,8 +270,11 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
           phoneToProjects[phone] = Array.from(new Set(phoneToProjects[phone]));
         });
 
+        const projectList = ["All", ...Array.from(projectSet).sort((a, b) => a.localeCompare(b))];
+        projectLinksCache = { timestamp: Date.now(), phoneToProjects, projectList };
+
         setMemberProjectsByPhone(phoneToProjects);
-        setAvailableProjects(["All", ...Array.from(projectSet).sort((a, b) => a.localeCompare(b))]);
+        setAvailableProjects(projectList);
       } catch (error) {
         console.error("Error loading project links:", error);
       }
@@ -224,30 +283,69 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     void loadProjectLinks();
   }, []);
 
+  useEffect(() => {
+    const loadRatedMembers = async () => {
+      try {
+        if (ratedMembersCache && Date.now() - ratedMembersCache.timestamp < SUPPORTING_DATA_TTL_MS) {
+          setRatedMemberIds(ratedMembersCache.ratedIds);
+          return;
+        }
+
+        const snapshot = await getDocs(query(collectionGroup(db, "interactions")));
+        const ratedIds = new Set();
+
+        snapshot.docs.forEach((interactionDoc) => {
+          const data = interactionDoc.data() || {};
+          const isRated =
+            data.ratingType &&
+            data.ratingType !== "not_rated" &&
+            (Number(data.workRating) > 0 || Number(data.boRating) > 0 || Number(data.referrerRating) > 0);
+          if (!isRated) return;
+
+          const userId = interactionDoc.ref.parent.parent?.id;
+          if (userId) ratedIds.add(userId);
+        });
+
+        ratedMembersCache = { timestamp: Date.now(), ratedIds };
+        setRatedMemberIds(ratedIds);
+      } catch (error) {
+        console.error("Error loading rated members:", error);
+      }
+    };
+
+    void loadRatedMembers();
+  }, []);
+
   const memberIndex = useMemo(() => {
+    // `member` is already normalized once in App.jsx's Layout (normalizeMemberRecord),
+    // so full_name/phone_number/category/etc. are already direct properties here.
+    // Re-running the getMemberX() fuzzy key-matching helpers on every one of 15k+ rows
+    // was the dominant cost of this list (each helper rescans every raw key on the record
+    // for every candidate name) — read the precomputed fields directly instead.
     return members.map((member) => {
-      const name = getMemberName(member);
-      const email = getMemberEmail(member);
-      const phone = getMemberPhone(member) || "";
-      const organization = getMemberOrganization(member);
-      const service = getMemberService(member);
-      const rank = getMemberRank(member);
-      const state = getMemberState(member);
-      const city = getMemberCity(member);
-      const education = getMemberEducation(member);
-      const skills = parseMemberSkills(member);
-      const experienceText = getMemberExperience(member);
+      const name = member.full_name || getMemberName(member);
+      const email = member.email || getMemberEmail(member);
+      const phone = member.phone_number || getMemberPhone(member) || "";
+      const category = member.category || getMemberCategory(member);
+      const service = member.service || getMemberService(member);
+      const rank = member.rank || getMemberRank(member);
+      const state = member.state || getMemberState(member);
+      const city = member.city || getMemberCity(member);
+      const education = member.education || getMemberEducation(member);
+      const skills = Array.isArray(member.skills) ? member.skills : parseMemberSkills(member);
+      const experienceText = member.experience || member.total_experience || getMemberExperience(member);
       const experienceValue = parseFloat(experienceText);
       const memberPhoneDigits = normalizeProjectPhone(phone);
       const projectLabels = memberProjectsByPhone[memberPhoneDigits] || [];
       const projectLabelsLower = projectLabels.map((project) => String(project).toLowerCase());
+      const registrationDate = parseMemberDate(member.registration_date);
 
       return {
         ...member,
         __name: name,
         __emailLower: String(email || "").toLowerCase(),
         __phoneLower: String(phone || "").toLowerCase(),
-        __organizationLower: String(organization || "").toLowerCase(),
+        __categoryLower: String(category || "").toLowerCase(),
         __serviceLower: String(service || "").toLowerCase(),
         __rankLower: String(rank || "").toLowerCase(),
         __stateLower: String(state || "").toLowerCase(),
@@ -261,7 +359,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
           name,
           email,
           phone,
-          organization,
+          category,
           service,
           rank,
           state,
@@ -273,14 +371,17 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
           .join(" ")
           .toLowerCase(),
         __experienceValue: Number.isFinite(experienceValue) ? experienceValue : NaN,
-        __tagsLower: String(member.tags || member.Tags || "").toLowerCase(),
+        __dataTagsLower: (Array.isArray(member.tags) ? member.tags : []).map((tag) => String(tag).toLowerCase()),
+        __registrationDateMs: registrationDate ? registrationDate.getTime() : null,
+        __isRated: ratedMemberIds.has(member.id),
+        __isTagged: skills.some((skill) => String(skill).trim()),
       };
     });
-  }, [members, memberProjectsByPhone]);
+  }, [members, memberProjectsByPhone, ratedMemberIds]);
   // Dynamic filter options — single pass over memberIndex (was 12 passes before)
   const filterOptions = useMemo(() => {
     const genderSet = new Set();
-    const orgSet = new Set();
+    const categorySet = new Set();
     const serviceSet = new Set();
     const rankSet = new Set();
     const levelSet = new Set();
@@ -290,6 +391,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     const educationSet = new Set();
     const statusSet = new Set();
     const skillsSet = new Set();
+    const dataTagsSet = new Set();
     const experiences = [];
 
     for (const member of memberIndex) {
@@ -297,7 +399,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         const g = String(member.gender).trim();
         genderSet.add(g.toLowerCase() === "male" ? "Male" : g.toLowerCase() === "female" ? "Female" : g);
       }
-      if (member.organization) orgSet.add(String(member.organization).trim());
+      if (member.category) categorySet.add(String(member.category).trim());
       if (member.service)      serviceSet.add(String(member.service).trim());
       if (member.rank)         rankSet.add(String(member.rank).trim());
       if (member.level)        levelSet.add(String(member.level).trim());
@@ -307,16 +409,22 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       if (member.education)    educationSet.add(String(member.education).trim());
       if (member.status)       statusSet.add(String(member.status).trim());
       for (const s of member.__skills) skillsSet.add(s);
+      if (Array.isArray(member.tags)) {
+        for (const t of member.tags) {
+          const trimmed = String(t).trim();
+          if (trimmed) dataTagsSet.add(trimmed);
+        }
+      }
       if (!isNaN(member.__experienceValue) && member.__experienceValue >= 0) {
         experiences.push(member.__experienceValue);
       }
     }
 
-    const toSorted = (set) => ["All", ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+    const toSorted = (set) => Array.from(set).sort((a, b) => a.localeCompare(b));
 
-    let buckets = ["All"];
+    let buckets = [];
     if (experiences.length === 0) {
-      buckets = ["All", "0-1 yr", "1-3 yrs", "3-5 yrs", "5-10 yrs", "10+ yrs"];
+      buckets = ["0-1 yr", "1-3 yrs", "3-5 yrs", "5-10 yrs", "10+ yrs"];
     } else {
       const maxExp = Math.max(...experiences);
       const ceiling = Math.ceil(maxExp / 5) * 5;
@@ -334,7 +442,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
 
     return {
       Gender:           toSorted(genderSet),
-      Category:         toSorted(orgSet),
+      Category:         toSorted(categorySet),
       Service:          toSorted(serviceSet),
       Rank:             toSorted(rankSet),
       Level:            toSorted(levelSet),
@@ -342,11 +450,14 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       City:             toSorted(citySet),
       State:            toSorted(stateSet),
       Education:        toSorted(educationSet),
-      Project:          availableProjects,
+      Project:          availableProjects.filter((p) => p !== "All"),
       Status:           toSorted(statusSet),
-      Tags:             ["All", ...Array.from(skillsSet).sort((a, b) => a.localeCompare(b))],
-      "Placement Status": ["All", "Placed", "Active"],
+      Tags:             Array.from(skillsSet).sort((a, b) => a.localeCompare(b)),
+      "BO Tags":      Array.from(dataTagsSet).sort((a, b) => a.localeCompare(b)),
+      "Placement Status": ["Placed", "Active"],
       Experience:       buckets,
+      "Is Rated?":      ["Yes", "No"],
+      "Is Tagged?":     ["Yes", "No"],
     };
   }, [memberIndex, availableProjects]);
 
@@ -380,11 +491,17 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
 
   useEffect(() => {
     const loadTags = async () => {
+      if (tagsCache && Date.now() - tagsCache.timestamp < SUPPORTING_DATA_TTL_MS) {
+        setAvailableTags(tagsCache.tags);
+        return;
+      }
+
       const snapshot = await getDocs(collection(db, "tags"));
       const tags = snapshot.docs
         .map((tagDoc) => normalizeTagLabel({ id: tagDoc.id, ...tagDoc.data() }))
         .filter(Boolean);
       const uniqueTags = Array.from(new Set(tags)).sort((a, b) => a.localeCompare(b));
+      tagsCache = { timestamp: Date.now(), tags: uniqueTags };
       setAvailableTags(uniqueTags);
     };
 
@@ -400,22 +517,27 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   const clearFilters = () => {
     startTransition(() => {
       setSidebarFilters({
-        Gender: "All",
-        Category: "All",
-        Service: "All",
-        Rank: "All",
-        Level: "All",
-        Trade: "All",
-        City: "All",
-        State: "All",
-        Education: "All",
-        Project: "All",
+        Gender: [],
+        Category: [],
+        Service: [],
+        Rank: [],
+        Level: [],
+        Trade: [],
+        City: [],
+        State: [],
+        Education: [],
+        Project: [],
         Status: "All",
         "Placement Status": "All",
-        Experience: "All",
-        Tags: "All",
+        Experience: [],
+        Tags: [],
+        "BO Tags": [],
+        "Is Rated?": [],
+        "Is Tagged?": [],
       });
       setRetirementStatus("All");
+      setRegistrationDateFrom("");
+      setRegistrationDateTo("");
       setAgeRange([ageBounds.min, ageBounds.max]);
     });
   };
@@ -434,14 +556,16 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   const filteredMembers = useMemo(() => {
     const list = [];
     const searchTerm = debouncedSearchTerm.trim().toLowerCase();
-    const selectedSidebarFilters = Object.entries(sidebarFilters).filter(([, value]) => value !== "All");
+    const selectedSidebarFilters = Object.entries(sidebarFilters).filter(([, value]) =>
+      Array.isArray(value) ? value.length > 0 : value !== "All"
+    );
     const activeAgeFilter = ageRange[0] > ageBounds.min || ageRange[1] < ageBounds.max;
-    const activeExperienceFilter = selectedSidebarFilters.find(([key]) => key === "Experience");
-    const experienceRange = activeExperienceFilter ? parseExperienceRange(activeExperienceFilter[1]) : null;
+    const fromBoundaryMs = parseDateBoundary(registrationDateFrom, false)?.getTime() ?? null;
+    const toBoundaryMs = parseDateBoundary(registrationDateTo, true)?.getTime() ?? null;
 
     const fieldMap = {
       Gender: "gender",
-      Category: "organization",
+      Category: "category",
       Service: "service",
       Rank: "rank",
       Level: "level",
@@ -452,7 +576,10 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       Project: "project",
     };
 
-    const lowercasedSidebarFilters = selectedSidebarFilters.map(([key, value]) => [key, String(value).toLowerCase()]);
+    const lowercasedSidebarFilters = selectedSidebarFilters.map(([key, value]) => [
+      key,
+      Array.isArray(value) ? value.map((v) => String(v).toLowerCase()) : String(value).toLowerCase(),
+    ]);
 
     for (const member of memberIndex) {
       if (searchTerm) {
@@ -469,15 +596,29 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       if (filterPlaced === "active" && member.isPlaced === true) continue;
       if (retirementStatus !== "All" && member.retirement_status !== retirementStatus) continue;
 
+      if (fromBoundaryMs !== null || toBoundaryMs !== null) {
+        if (member.__registrationDateMs === null) continue;
+        if (fromBoundaryMs !== null && member.__registrationDateMs < fromBoundaryMs) continue;
+        if (toBoundaryMs !== null && member.__registrationDateMs > toBoundaryMs) continue;
+      }
+
       if (activeAgeFilter) {
         const age = member.age_years;
         if (!Number.isFinite(age) || age < ageRange[0] || age > ageRange[1]) continue;
       }
 
       let matchesSidebar = true;
-      for (const [key, value] of lowercasedSidebarFilters) {
+      for (const [key, values] of lowercasedSidebarFilters) {
         if (key === "Tags") {
-          if (!member.__skillsLower.some((tag) => tag === value)) {
+          if (!values.some((v) => member.__skillsLower.includes(v))) {
+            matchesSidebar = false;
+            break;
+          }
+          continue;
+        }
+
+        if (key === "BO Tags") {
+          if (!values.some((v) => member.__dataTagsLower.includes(v))) {
             matchesSidebar = false;
             break;
           }
@@ -485,18 +626,37 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         }
 
         if (key === "Placement Status") {
-          const isPlacedVal = value === "placed";
-          if (member.isPlaced !== isPlacedVal) {
-            matchesSidebar = false;
-            break;
-          }
+          const wantsPlaced = values.includes("placed");
+          const wantsActive = values.includes("active");
+          if (wantsPlaced && !wantsActive && member.isPlaced !== true) { matchesSidebar = false; break; }
+          if (wantsActive && !wantsPlaced && member.isPlaced === true) { matchesSidebar = false; break; }
+          continue;
+        }
+
+        if (key === "Is Rated?") {
+          const wantsYes = values.includes("yes");
+          const wantsNo = values.includes("no");
+          if (wantsYes && !wantsNo && !member.__isRated) { matchesSidebar = false; break; }
+          if (wantsNo && !wantsYes && member.__isRated) { matchesSidebar = false; break; }
+          continue;
+        }
+
+        if (key === "Is Tagged?") {
+          const wantsYes = values.includes("yes");
+          const wantsNo = values.includes("no");
+          if (wantsYes && !wantsNo && !member.__isTagged) { matchesSidebar = false; break; }
+          if (wantsNo && !wantsYes && member.__isTagged) { matchesSidebar = false; break; }
           continue;
         }
 
         if (key === "Experience") {
-          if (!experienceRange) continue;
+          const ranges = values.map((v) => parseExperienceRange(v)).filter(Boolean);
+          if (!ranges.length) continue;
           const exp = member.__experienceValue;
-          if (!Number.isFinite(exp) || exp < experienceRange.min || (experienceRange.max !== Infinity && exp > experienceRange.max)) {
+          const matchesAny = Number.isFinite(exp) && ranges.some(
+            (r) => exp >= r.min && (r.max === Infinity || exp <= r.max)
+          );
+          if (!matchesAny) {
             matchesSidebar = false;
             break;
           }
@@ -504,7 +664,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         }
 
         if (key === "Project") {
-          if (!member.__projectsLower.some((project) => project === value)) {
+          if (!values.some((v) => member.__projectsLower.includes(v))) {
             matchesSidebar = false;
           }
           if (!matchesSidebar) break;
@@ -513,15 +673,16 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
 
         const dbField = fieldMap[key];
         if (!dbField) continue;
-        if (dbField === "organization" && member.__organizationLower !== value) matchesSidebar = false;
-        else if (dbField === "service" && member.__serviceLower !== value) matchesSidebar = false;
-        else if (dbField === "rank" && member.__rankLower !== value) matchesSidebar = false;
-        else if (dbField === "state" && member.__stateLower !== value) matchesSidebar = false;
-        else if (dbField === "city" && member.__cityLower !== value) matchesSidebar = false;
-        else if (dbField === "education" && member.__educationLower !== value) matchesSidebar = false;
-        else if (!["organization", "service", "rank", "state", "city", "education"].includes(dbField) && String(member[dbField] || "").toLowerCase() !== value) {
-          matchesSidebar = false;
-        }
+        let memberValue;
+        if (dbField === "category") memberValue = member.__categoryLower;
+        else if (dbField === "service") memberValue = member.__serviceLower;
+        else if (dbField === "rank") memberValue = member.__rankLower;
+        else if (dbField === "state") memberValue = member.__stateLower;
+        else if (dbField === "city") memberValue = member.__cityLower;
+        else if (dbField === "education") memberValue = member.__educationLower;
+        else memberValue = String(member[dbField] || "").toLowerCase();
+
+        if (!values.includes(memberValue)) matchesSidebar = false;
 
         if (!matchesSidebar) break;
       }
@@ -537,25 +698,25 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     });
 
     return list;
-  }, [memberIndex, debouncedSearchTerm, filterPlaced, sidebarFilters, retirementStatus, ageRange, ageBounds.min, ageBounds.max]);
+  }, [memberIndex, debouncedSearchTerm, filterPlaced, sidebarFilters, retirementStatus, registrationDateFrom, registrationDateTo, ageRange, ageBounds.min, ageBounds.max]);
 
   const totalItems = filteredMembers.length;
-  const totalPages = Math.max(1, Math.ceil(totalItems / rowsPerPage));
+  const totalPages = rowsPerPage === Infinity ? 1 : Math.max(1, Math.ceil(totalItems / rowsPerPage));
   const safeCurrentPage = Math.min(currentPage, totalPages);
-  const pageStart = (safeCurrentPage - 1) * rowsPerPage;
-  const pageMembers = filteredMembers.slice(pageStart, pageStart + rowsPerPage);
+  const pageStart = rowsPerPage === Infinity ? 0 : (safeCurrentPage - 1) * rowsPerPage;
+  const pageMembers = rowsPerPage === Infinity ? filteredMembers : filteredMembers.slice(pageStart, pageStart + rowsPerPage);
 
   useEffect(() => { setCurrentPage(1); }, [filteredMembers]);
 
   const toggleFilter = () => setIsFilterOpen(!isFilterOpen);
 
-  const openTagModal = (member) => {
+  const openTagModal = useCallback((member) => {
     setTagModalMember(member);
     setSelectedTags(parseMemberSkills(member));
     setTagSearchTerm("");
     setTagPickerOpen(false);
     setTagModalError("");
-  };
+  }, []);
 
   const closeTagModal = () => {
     setTagModalMember(null);
@@ -627,9 +788,18 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     });
   };
 
-  const openRemoveTagConfirm = (member, tag) => {
+  const openRemoveTagConfirm = useCallback((member, tag) => {
     setRemoveTagTarget({ member, tag });
-  };
+  }, []);
+
+  const openTagsPopover = useCallback((member, anchorRect) => {
+    setTagsPopover({ member, anchorRect });
+  }, []);
+
+  const virtualRowItemData = useMemo(
+    () => ({ items: pageMembers, onMemberClick, openTagModal, openRemoveTagConfirm, openTagsPopover }),
+    [pageMembers, onMemberClick, openTagModal, openRemoveTagConfirm, openTagsPopover]
+  );
 
   const closeRemoveTagConfirm = () => {
     setRemoveTagTarget(null);
@@ -672,13 +842,6 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     });
   };
 
-  const filterData = {
-    filters: sidebarFilters,
-    handleFilterChange,
-    clearFilters,
-    options: filterOptions,
-  };
-
   const filterKeys = [
     "Gender",
     "Category",
@@ -691,19 +854,30 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     "Education",
     "Project",
     "Tags",
+    "BO Tags",
     "Experience",
+    "Is Rated?",
+    "Is Tagged?",
   ];
 
-  // Close dropdown on click-outside
+  // Close tags popover on click-outside or Escape
   useEffect(() => {
+    if (!tagsPopover) return;
     const handleClickOutside = (event) => {
-      if (filtersRef.current && !filtersRef.current.contains(event.target) && openDropdown) {
-        setOpenDropdown(null);
+      if (tagsPopoverRef.current && !tagsPopoverRef.current.contains(event.target)) {
+        setTagsPopover(null);
       }
     };
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setTagsPopover(null);
+    };
     document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [openDropdown]);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [tagsPopover]);
 
   // Export to Excel (XLSX)
   const handleExportXLSX = () => {
@@ -711,7 +885,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       Name: getMemberName(member),
       Mobile: getMemberPhone(member) || "",
       Email: getMemberEmail(member) || "",
-      Category: getMemberOrganization(member) || "",
+      Category: getMemberCategory(member) || "",
       Service: getMemberService(member) || "",
       Rank: getMemberRank(member) || "",
       Gender: member.gender || "",
@@ -750,95 +924,11 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   // Loading state
   if (!isMembersLoaded) {
     return (
-      <div className="member-list-page" style={pageShellStyle}>
-        <style>{`
-          @media (min-width: 768px) {
-            .member-list-page {
-              padding: 36px;
-            }
-          }
-        `}</style>
-        <div style={{
-          width: "100%",
-          backgroundColor: "#fff",
-          borderRadius: "12px",
-          padding: "16px",
-          marginBottom: "20px",
-          boxShadow: "0 4px 6px rgba(0,0,0,0.06)",
-          boxSizing: "border-box",
-        }}>
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "12px" }}>
-            <div style={{ position: "relative", flex: 1, minWidth: "220px" }}>
-              <div style={{ height: "42px", borderRadius: "8px", background: "#eef2f7" }} />
-            </div>
-            <div style={{ width: "150px", height: "34px", borderRadius: "999px", background: "#dcfce7", marginLeft: "auto" }} />
-            <div style={{ width: "110px", height: "40px", borderRadius: "8px", background: "#eef2f7" }} />
-            <div style={{ width: "110px", height: "40px", borderRadius: "8px", background: "#eef2f7" }} />
-          </div>
-        </div>
-
-        <div style={{
-          width: "100%",
-          height: "70vh",
-          minHeight: "460px",
-          backgroundColor: "#fff",
-          borderRadius: "12px",
-          boxShadow: "0 4px 6px rgba(0,0,0,0.06)",
-          display: "flex",
-          justifyContent: "flex-start",
-          alignItems: "stretch",
-          overflow: "hidden",
-          boxSizing: "border-box",
-        }}>
-          <div style={{ width: "100%", maxWidth: "none", display: "flex", flexDirection: "column", gap: "18px", height: "100%" }}>
-            <div style={{ textAlign: "center" }}>
-              <div style={{ fontSize: "40px", marginBottom: "12px", animation: "spin 1s linear infinite" }}>⏳</div>
-              <p style={{ fontSize: "16px", color: "#666", margin: "0 0 8px" }}>Loading members...</p>
-              <div style={{ fontSize: "14px", color: "#94a3b8", fontWeight: 600 }}>
-                {loadProgress > 0 ? `Loading data ${loadProgress}%` : "Connecting..."}
-              </div>
-            </div>
-            <div style={{
-              width: "100%",
-              display: "grid",
-              gridTemplateColumns: "1.2fr 0.8fr 0.8fr 0.8fr 0.8fr 0.8fr 1fr",
-              gap: "10px",
-              marginBottom: "12px",
-            }}>
-              {Array.from({ length: 7 }).map((_, index) => (
-                <div key={index} style={{ height: "16px", borderRadius: "999px", background: "#e2e8f0" }} />
-              ))}
-            </div>
-            <div style={{ width: "100%", display: "grid", gap: "10px" }}>
-              {Array.from({ length: 8 }).map((_, rowIndex) => (
-                <div key={rowIndex} style={{
-                  width: "100%",
-                  display: "grid",
-                  gridTemplateColumns: "1.2fr 0.8fr 0.8fr 0.8fr 0.8fr 0.8fr 1fr",
-                  gap: "10px",
-                }}>
-                  {Array.from({ length: 7 }).map((__, cellIndex) => (
-                    <div
-                      key={cellIndex}
-                      style={{
-                        height: "18px",
-                        borderRadius: "999px",
-                        background: cellIndex === 0 ? "#dbeafe" : "#eef2f7",
-                      }}
-                    />
-                  ))}
-                </div>
-              ))}
-            </div>
-            <style>{`
-              @keyframes spin {
-                0% { transform: rotate(0deg); }
-                100% { transform: rotate(360deg); }
-              }
-            `}</style>
-          </div>
-        </div>
-      </div>
+      <SkeletonLoader
+        rows={10}
+        fullPage
+        label={loadProgress > 0 ? `Loading members — ${loadProgress}%` : "Loading members…"}
+      />
     );
   }
 
@@ -848,6 +938,32 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         .member-list-page {
           padding: 36px;
         }
+      }
+      .member-date-range-wrapper {
+        width: 100%;
+      }
+      .member-date-range-input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        background: #fff;
+        font-size: 12px;
+        color: #111827;
+        outline: none;
+        font-family: inherit;
+      }
+      .member-date-range-input:focus {
+        border-color: #2563eb;
+        box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+      }
+      #member-date-range-portal {
+        position: relative;
+        z-index: 10200;
+      }
+      .member-date-range-popper {
+        z-index: 10200;
       }
     `}</style>
       {/* Header Card with Search, Total Badge, Filters, Export */}
@@ -859,6 +975,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
               <input
               type="text"
               placeholder="Search name, mobile, email..."
+              aria-label="Search members by name, mobile, or email"
               value={searchTerm}
               onChange={(e) => {
                 const nextValue = e.target.value;
@@ -933,7 +1050,6 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         {/* Inline Filters */}
         {isFilterOpen && (
           <div
-            ref={filtersRef}
             style={{
               borderTop: "1px solid #e5e7eb",
               marginTop: "14px",
@@ -985,75 +1101,17 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
                 alignItems: "start",
               }}
             >
-              {filterKeys.map(filterKey => {
-                const selectedValue = sidebarFilters[filterKey];
-                const filterOpts = filterOptions[filterKey] || [];
-                const searchTerm = filterSearchTerms[filterKey] || "";
-                const filteredOpts = filterOpts.filter(opt => opt.toLowerCase().includes(searchTerm.toLowerCase()));
-                const isDropdownOpen = openDropdown === filterKey;
-
-                return (
-                  <div
-                    key={filterKey}
-                    style={{
-                      padding: "4px 0",
-                      minWidth: 0,
-                    }}
-                  >
-                    <label style={{ display: "block", marginBottom: "6px", fontWeight: "700", fontSize: "12px", textTransform: "capitalize", color: "#334155" }}>{filterKey}</label>
-                    <div style={{ position: "relative" }}>
-                      <div
-                        onClick={() => setOpenDropdown(k => (k === filterKey ? null : filterKey))}
-                        style={{
-                          padding: "11px 12px",
-                          border: "1px solid #cbd5e1",
-                          borderRadius: "10px",
-                          background: "linear-gradient(180deg, #ffffff 0%, #f8fafc 100%)",
-                          cursor: "pointer",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          fontSize: "13px",
-                          color: "#0f172a",
-                          boxShadow: "inset 0 1px 0 rgba(255,255,255,0.9)",
-                        }}
-                      >
-                        <span>{selectedValue || "All"}</span>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ transform: isDropdownOpen ? "rotate(180deg)" : "rotate(0)", transition: "transform 0.2s" }}><path d="M6 9l6 6 6-6" /></svg>
-                      </div>
-                      {isDropdownOpen && (
-                        <div style={{ position: "absolute", top: "100%", left: 0, right: 0, background: "#fff", border: "1px solid #dbe3ee", borderRadius: "10px", marginTop: "6px", zIndex: 200, maxHeight: "240px", overflow: "hidden", display: "flex", flexDirection: "column", boxShadow: "0 14px 30px rgba(15, 23, 42, 0.12)" }}>
-                          <input autoFocus type="text" value={searchTerm} onChange={(e) => setFilterSearchTerms({ ...filterSearchTerms, [filterKey]: e.target.value })} placeholder="Search..." style={{ padding: "10px 12px", borderBottom: "1px solid #e2e8f0", outline: "none", fontSize: "12px", color: "#0f172a", background: "#f8fafc" }} />
-                          <div style={{ maxHeight: "180px", overflowY: "auto" }}>
-                            {filteredOpts.length === 0 ? <div style={{ padding: "10px 12px", color: "#94a3b8", fontSize: "12px" }}>No options</div> : filteredOpts.map(o => (
-                              <div key={o} onClick={() => { handleFilterChange(filterKey, o); setOpenDropdown(null); }} style={{ padding: "9px 12px", cursor: "pointer", background: selectedValue === o ? "#eff6ff" : "transparent", display: "flex", justifyContent: "space-between", fontSize: "12px", color: "#0f172a" }}><span>{o}</span>{selectedValue === o && <span style={{ color: "#10b981", fontWeight: "700" }}>✓</span>}</div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-                gap: "12px",
-                alignItems: "stretch",
-              }}
-            >
-              <div
-                style={{
-                  background: "#f8fafc",
-                  border: "1px solid #dbe3ee",
-                  borderRadius: "12px",
-                  padding: "14px",
-                  boxShadow: "inset 0 1px 0 rgba(255,255,255,0.8)",
-                }}
-              >
-                <label style={{ display: "block", marginBottom: "8px", fontWeight: "700", fontSize: "12px", color: "#334155" }}>Retirement Status</label>
+              {filterKeys.map(filterKey => (
+                <MultiSelectDropdown
+                  key={filterKey}
+                  label={filterKey}
+                  options={filterOptions[filterKey] || []}
+                  selected={sidebarFilters[filterKey] || []}
+                  onChange={(next) => handleFilterChange(filterKey, next)}
+                />
+              ))}
+              <div style={{ padding: "4px 0", minWidth: 0 }}>
+                <label style={{ display: "block", marginBottom: "6px", fontWeight: "700", fontSize: "12px", color: "#334155" }}>Retirement Status</label>
                 <select
                   value={retirementStatus}
                   onChange={(e) => {
@@ -1067,9 +1125,9 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
                     padding: "11px 12px",
                     border: "1px solid #cbd5e1",
                     borderRadius: "10px",
-                    background: "#fff",
+                    background: "linear-gradient(180deg, #ffffff 0%, #f8fafc 100%)",
                     fontSize: "13px",
-                    color: "#111827",
+                    color: "#0f172a",
                     outline: "none",
                     boxShadow: "inset 0 1px 0 rgba(255,255,255,0.9)",
                   }}
@@ -1079,7 +1137,60 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
                   <option value="Not Retired">Not Retired</option>
                 </select>
               </div>
-              <div style={{ border: "1px solid #dbe3ee", borderRadius: "12px", background: "#f8fafc", overflow: "hidden" }}>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "12px",
+                alignItems: "stretch",
+              }}
+            >
+              <div
+                style={{
+                  flex: "1 1 320px",
+                  background: "#f8fafc",
+                  border: "1px solid #dbe3ee",
+                  borderRadius: "10px",
+                  padding: "10px",
+                  boxShadow: "inset 0 1px 0 rgba(255,255,255,0.8)",
+                }}
+              >
+                <label style={{ display: "block", marginBottom: "6px", fontWeight: "700", fontSize: "11px", color: "#334155" }}>Date Range</label>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                  <DatePicker
+                    selected={toDatePickerValue(registrationDateFrom)}
+                    onChange={(date) =>
+                      startTransition(() => {
+                        setRegistrationDateFrom(toDateInputValue(date));
+                      })
+                    }
+                    dateFormat="dd MMM yyyy"
+                    placeholderText="From date"
+                    showPopperArrow={false}
+                    className="member-date-range-input"
+                    wrapperClassName="member-date-range-wrapper"
+                    portalId="member-date-range-portal"
+                    popperClassName="member-date-range-popper"
+                  />
+                  <DatePicker
+                    selected={toDatePickerValue(registrationDateTo)}
+                    onChange={(date) =>
+                      startTransition(() => {
+                        setRegistrationDateTo(toDateInputValue(date));
+                      })
+                    }
+                    dateFormat="dd MMM yyyy"
+                    placeholderText="To date"
+                    showPopperArrow={false}
+                    className="member-date-range-input"
+                    wrapperClassName="member-date-range-wrapper"
+                    portalId="member-date-range-portal"
+                    popperClassName="member-date-range-popper"
+                  />
+                </div>
+              </div>
+              <div style={{ flex: "1 1 280px", border: "1px solid #dbe3ee", borderRadius: "12px", background: "#f8fafc", overflow: "hidden" }}>
                 <DualRangeSlider
                   label="Age Range"
                   helperText="Drag both handles to narrow the visible age range."
@@ -1122,7 +1233,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
               width="100%"
               itemCount={pageMembers.length}
               itemSize={ROW_HEIGHT}
-              itemData={{ items: pageMembers, onMemberClick, openTagModal, openRemoveTagConfirm }}
+              itemData={virtualRowItemData}
               overscanCount={6}
             >
               {VirtualRow}
@@ -1142,11 +1253,16 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
               <span style={{ fontSize: "12.5px", color: "#64748b" }}>Rows per page:</span>
               <select
-                value={rowsPerPage}
-                onChange={(e) => { setRowsPerPage(Number(e.target.value)); setCurrentPage(1); }}
+                value={rowsPerPage === Infinity ? "all" : rowsPerPage}
+                onChange={(e) => {
+                  const value = e.target.value === "all" ? Infinity : Number(e.target.value);
+                  setRowsPerPage(value);
+                  setCurrentPage(1);
+                }}
                 style={{ padding: "4px 8px", borderRadius: "8px", border: "1.5px solid #e2e8f0", fontSize: "13px", background: "#fff", cursor: "pointer" }}
               >
-                {[100, 250, 500, 1000, 2000].map((n) => (
+                <option value="all">All</option>
+                {[100, 500, 1000, 5000].map((n) => (
                   <option key={n} value={n}>{n}</option>
                 ))}
               </select>
@@ -1213,6 +1329,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
               <button
                 type="button"
                 onClick={closeTagModal}
+                aria-label="Close"
                 style={{
                   border: "none",
                   background: "#f1f5f9",
@@ -1389,6 +1506,60 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {tagsPopover && (
+        <div
+          ref={tagsPopoverRef}
+          style={{
+            position: "fixed",
+            top: Math.min(tagsPopover.anchorRect.bottom + 6, window.innerHeight - 260),
+            left: Math.min(tagsPopover.anchorRect.left, window.innerWidth - 240),
+            width: "220px",
+            maxHeight: "260px",
+            overflowY: "auto",
+            background: "#fff",
+            border: "1px solid #e2e8f0",
+            borderRadius: "12px",
+            boxShadow: "0 12px 30px rgba(15, 23, 42, 0.18)",
+            zIndex: 3500,
+            padding: "10px",
+          }}
+        >
+          <div style={{ fontSize: "12px", fontWeight: 700, color: "#334155", marginBottom: "8px" }}>
+            All Tags
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+            {(tagsPopover.member.__skills || []).map((tag) => (
+              <span
+                key={tag}
+                style={{ display: "inline-flex", alignItems: "center", gap: "4px", padding: "4px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#334155", fontSize: "12px", fontWeight: 600 }}
+              >
+                {tag}
+                <button
+                  type="button"
+                  onClick={() => {
+                    openRemoveTagConfirm(tagsPopover.member, tag);
+                    setTagsPopover(null);
+                  }}
+                  style={{ width: "14px", height: "14px", borderRadius: "50%", border: "none", background: "#cbd5e1", color: "#0f172a", fontSize: "10px", cursor: "pointer", padding: 0, lineHeight: 1, display: "inline-flex", alignItems: "center", justifyContent: "center" }}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              openTagModal(tagsPopover.member);
+              setTagsPopover(null);
+            }}
+            style={{ marginTop: "10px", width: "100%", padding: "6px 8px", borderRadius: "8px", border: "1px solid #1976d2", background: "#e3f2fd", color: "#1565c0", fontWeight: 700, cursor: "pointer", fontSize: "12px" }}
+          >
+            + Manage Tags
+          </button>
         </div>
       )}
 

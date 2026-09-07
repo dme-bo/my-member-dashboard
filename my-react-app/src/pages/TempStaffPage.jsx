@@ -2,6 +2,7 @@
 import { useState, useMemo, useEffect, useRef } from "react";
 import {
   collection,
+  db,
   query,
   onSnapshot,
   addDoc,
@@ -9,10 +10,9 @@ import {
   orderBy,
   serverTimestamp,
   Timestamp,
-} from "firebase/firestore";
-import { db } from "../firebase";
-import FilterSidebar from "../components/FilterSidebar";
+} from "../firestoreClient";
 import * as XLSX from "xlsx";
+import SkeletonLoader from "../components/SkeletonLoader";
 
 export default function TempStaffPage() {
   const [selectedMember, setSelectedMember] = useState(null);
@@ -64,6 +64,16 @@ export default function TempStaffPage() {
     setTimeout(() => setToast({ show: false, message: "", type: "success" }), 4000);
   };
 
+  // Both listeners below poll a full collection every 10s (see firestoreClient.js's
+  // onSnapshot). Their queries don't depend on viewMode, so a ref (rather than a
+  // [viewMode] dependency) lets the "which tab is loading" check stay current
+  // without tearing down and resubscribing (== an extra full refetch of both
+  // collections) on every tab toggle.
+  const viewModeRef = useRef(viewMode);
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+  }, [viewMode]);
+
   // Fetch TCS Applications
   useEffect(() => {
     const q = query(collection(db, "tcsusersmaster"));
@@ -72,7 +82,7 @@ export default function TempStaffPage() {
       (snapshot) => {
         const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data(), type: "application" }));
         setMembersData(data);
-        if (viewMode === "applications") setLoading(false);
+        if (viewModeRef.current === "applications") setLoading(false);
       },
       (err) => {
         console.error("Firestore Error (applications):", err);
@@ -80,7 +90,7 @@ export default function TempStaffPage() {
       }
     );
     return () => unsubscribe();
-  }, [viewMode]);
+  }, []);
 
   // Fetch Coordinators
   useEffect(() => {
@@ -90,7 +100,7 @@ export default function TempStaffPage() {
       (snapshot) => {
         const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data(), type: "coordinator" }));
         setCoordinatorsData(data);
-        if (viewMode === "coordinators") setLoading(false);
+        if (viewModeRef.current === "coordinators") setLoading(false);
       },
       (err) => {
         console.error("Firestore Error (coordinators):", err);
@@ -98,7 +108,7 @@ export default function TempStaffPage() {
       }
     );
     return () => unsubscribe();
-  }, [viewMode]);
+  }, []);
 
   // Current data
   const currentData = viewMode === "applications" ? membersData : coordinatorsData;
@@ -395,16 +405,17 @@ export default function TempStaffPage() {
     }
   };
 
-  const filterData = { filters, handleFilterChange, clearFilters, options: dynamicFilterOptions };
   const filterKeys = viewMode === "applications"
     ? ["coordinator_name", "city", "status", "role"]
     : ["city", "coordinator_type"];
 
   if (loading) {
     return (
-      <div style={{ height: "100vh", width: "86vw",padding: "60px", textAlign: "center", fontSize: "18px", }}>
-        Loading {viewMode === "applications" ? "TCS Applications" : "Coordinators"}...
-      </div>
+      <SkeletonLoader
+        rows={8}
+        fullPage
+        label={`Loading ${viewMode === "applications" ? "TCS Applications" : "Coordinators"}…`}
+      />
     );
   }
 
@@ -420,6 +431,7 @@ export default function TempStaffPage() {
             <input
               type="text"
               placeholder={`Search by Name, Mobile${viewMode === "applications" ? ", Aadhaar, PAN" : ", Email"}...`}
+              aria-label="Search by name or mobile number"
               value={searchTerm}
               onChange={(e) => {
                 setSearchTerm(e.target.value);
@@ -427,7 +439,7 @@ export default function TempStaffPage() {
               }}
               style={{
                 padding: "12px 14px 12px 40px",
-                width: "126%",
+                width: "100%",
                 borderRadius: "8px",
                 border: "1px solid #d1d5db",
                 fontSize: "14px",
@@ -440,7 +452,7 @@ export default function TempStaffPage() {
 
           {/* Total Badge */}
           <span style={{ backgroundColor: "#dcfce7", color: "#166534", padding: "6px 14px", borderRadius: "20px", fontSize: "13px", fontWeight: "600", whiteSpace: "nowrap",marginLeft: "auto" }}>
-            Total Applications:- <strong>{viewMode === "applications" ? membersData.length : coordinatorsData.length}</strong>
+            Total Applications:- <strong>{filteredAndSortedMembers.length}</strong>
           </span>
 
           {/* Filters Button */}
@@ -449,8 +461,8 @@ export default function TempStaffPage() {
             style={{
               padding: "10px 20px",
               backgroundColor: "white",
-              border: "1px solid #10b981",
-              color: "#10b981",
+              border: "1px solid #1976d2",
+              color: "#1976d2",
               borderRadius: "8px",
               cursor: "pointer",
               fontWeight: "600",
@@ -734,7 +746,7 @@ export default function TempStaffPage() {
               </div>
 
               {/* Tabs */}
-              <div style={{ display: "flex", borderBottom: "1px solid #eee", background: "#f8fafc", flexShrink: 0 }}>
+              <div style={{ display: "flex", borderBottom: "1px solid #eee", background: "#f8fafc", flexShrink: 0, overflowX: "auto" }}>
                 {(selectedMember.type === "application"
                   ? ["personal", "bank", "documents", "interaction"]
                   : ["personal", "locations", "bank", "interaction"]

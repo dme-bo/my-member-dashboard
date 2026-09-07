@@ -92,8 +92,8 @@ export const pickMemberText = (record, keys, fallback = "") => {
   return text || fallback;
 };
 
-export const getMemberOrganization = (record) =>
-  pickMemberText(record, ["organization", "Organization", "category", "Category"]);
+export const getMemberCategory = (record) =>
+  pickMemberText(record, ["category", "Category", "organization", "Organization"]);
 
 export const getMemberName = (record) =>
   toTitleCase(
@@ -391,6 +391,64 @@ export const parseMemberDate = (dateInput) => {
   return null;
 };
 
+const toDateText = (value) => {
+  if (value === null || value === undefined || value === "") return "";
+  if (typeof value === "object" && typeof value.toDate === "function") {
+    const parsed = value.toDate();
+    return Number.isNaN(parsed.getTime()) ? "" : parsed.toISOString().slice(0, 10);
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? "" : value.toISOString().slice(0, 10);
+  }
+  return toText(value);
+};
+
+// Firestore Timestamps (and plain {seconds, nanoseconds} objects produced by some
+// import/export paths) must never reach JSX untouched — React throws "Objects are
+// not valid as a React child" if one is rendered directly. Convert any such value
+// found on a raw record to a plain date string before it gets spread into the
+// normalized record and potentially rendered as-is.
+const isTimestampLike = (value) =>
+  typeof value === "object" &&
+  value !== null &&
+  (typeof value.toDate === "function" ||
+    (typeof value.seconds === "number" && typeof value.nanoseconds === "number"));
+
+const timestampLikeToDateText = (value) => {
+  if (typeof value.toDate === "function") return toDateText(value);
+  const parsed = new Date(value.seconds * 1000 + Math.round(value.nanoseconds / 1e6));
+  return Number.isNaN(parsed.getTime()) ? "" : parsed.toISOString().slice(0, 10);
+};
+
+const sanitizeRawRecord = (raw) => {
+  if (!raw || typeof raw !== "object") return raw;
+  const sanitized = {};
+  for (const key of Object.keys(raw)) {
+    const value = raw[key];
+    sanitized[key] = isTimestampLike(value) ? timestampLikeToDateText(value) : value;
+  }
+  return sanitized;
+};
+
+export const getMemberEntryDate = (record) => {
+  const entryValue = firstPresent(record, ["entry_date", "registration_date", "Entry Date", "Registration Date"]);
+  const entryText = toDateText(entryValue);
+  if (entryText && parseMemberDate(entryText)) return entryText;
+
+  const createdValue = firstPresent(record, [
+    "created_time",
+    "createdAt",
+    "created_at",
+    "Created Time",
+    "CreatedAt",
+    "Created At",
+  ]);
+  const createdText = toDateText(createdValue);
+  if (createdText && parseMemberDate(createdText)) return createdText;
+
+  return entryText || createdText || "";
+};
+
 export const getMemberDateOfBirth = (record) =>
   pickMemberText(record, ["dateofbirth", "date_of_birth", "dob", "DOB", "Dob", "Date of Birth", "Date Of Birth"]);
 
@@ -440,7 +498,7 @@ export const isMemberRetired = (record) => {
 };
 
 export const normalizeMemberRecord = (raw = {}) => {
-  const organization = getMemberOrganization(raw);
+  const category = getMemberCategory(raw);
   const fullName = getMemberName(raw);
   const phoneNumber = getMemberPhone(raw);
   const rank = getMemberRank(raw);
@@ -460,15 +518,14 @@ export const normalizeMemberRecord = (raw = {}) => {
   const skillsText = skills.join(", ");
 
   return {
-    ...raw,
+    ...sanitizeRawRecord(raw),
     full_name: fullName,
     display_name: pickMemberText(raw, ["display_name", "displayName"], fullName),
     name: pickMemberText(raw, ["name"], fullName),
     phone_number: phoneNumber,
     phone: pickMemberText(raw, ["phone"], phoneNumber),
     mobile: pickMemberText(raw, ["mobile"], phoneNumber),
-    organization,
-    category: pickMemberText(raw, ["category"], organization),
+    category,
     BOCategory: pickMemberText(raw, ["BOCategory"]),
     service,
     rank,
@@ -479,7 +536,7 @@ export const normalizeMemberRecord = (raw = {}) => {
     gender: pickMemberText(raw, ["gender", "Gender"]),
     email: getMemberEmail(raw),
     member_id: pickMemberText(raw, ["member_id", "Member Id"]),
-    registration_date: pickMemberText(raw, ["entry_date", "registration_date", "Entry Date", "Registration Date"]),
+    registration_date: getMemberEntryDate(raw),
     total_experience: experience,
     experience,
     experience_years: (() => {
