@@ -18,6 +18,7 @@ import {
   where,
 } from "../firestoreClient";
 import { normalizeMemberRecord, getMemberName, getMemberPhone, getMemberEmail, getMemberCategory, parseMemberDate } from "../utils/memberFields";
+import RecordPager from "./RecordPager";
 import SkeletonLoader from "./SkeletonLoader";
 import { formatDateDDMMMYYYY, formatDateText, formatDateTimeDDMMMYYYY } from "../utils/dateFormat";
 
@@ -94,8 +95,13 @@ const getRatingTypeLabel = (ratingType) => {
   }
 };
 
-export default function MemberDetailModal({ member, memberRecords = [], onClose, onOpenTag, onOpenPartner }) {
-  const [activeTab, setActiveTab] = useState("personal");
+export default function MemberDetailModal({ member, memberRecords = [], onClose, onOpenTag, onOpenPartner, initialTab = "personal", onTabChange, pager }) {
+  const [activeTab, setActiveTabState] = useState(initialTab);
+  // Remember the tab in the parent so moving to the next/previous member keeps it.
+  const setActiveTab = (tabId) => {
+    setActiveTabState(tabId);
+    onTabChange?.(tabId);
+  };
   const [newNotesList, setNewNotesList] = useState([]);
   const [ratingDraft, setRatingDraft] = useState(null);
   const [savedNotes, setSavedNotes] = useState([]);
@@ -142,6 +148,9 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
   const [confirmDeleteRatingId, setConfirmDeleteRatingId] = useState(null);
 
   const normalizedMember = normalizeMemberRecord(member);
+  // Tags (stored in the member's skills field), shown in the footer: first 3, then See more.
+  const memberTags = [...new Set((Array.isArray(normalizedMember.skills) ? normalizedMember.skills : []).map((tag) => String(tag).trim()).filter(Boolean))];
+  const [showAllTags, setShowAllTags] = useState(false);
   const fullName = getMemberName(normalizedMember) || "N/A";
   const userId = normalizedMember.id || normalizedMember.uid || normalizedMember.member_id;
   const phoneNumber = getMemberPhone(normalizedMember);
@@ -291,20 +300,6 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     const month = String(date.getMonth() + 1).padStart(2, "0");
     const day = String(date.getDate()).padStart(2, "0");
     return `${year}-${month}-${day}`;
-  };
-
-  const formatCommaSeparatedValue = (value) => {
-    if (Array.isArray(value)) {
-      const items = value.map((item) => String(item).trim()).filter(Boolean);
-      return items.length > 0 ? items.join(", ") : "-";
-    }
-
-    if (typeof value === "string") {
-      const items = value.split(",").map((item) => item.trim()).filter(Boolean);
-      return items.length > 0 ? items.join(", ") : "-";
-    }
-
-    return value ? String(value) : "-";
   };
 
   // Toast function
@@ -1465,9 +1460,8 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
               {renderStars()}
             </div>
 
-            <button className="close-btn" onClick={onClose}>
-              ×
-            </button>
+            {pager && <RecordPager {...pager} dark style={{ marginRight: "12px" }} />}
+
           </div>
 
           {/* Tabs */}
@@ -1511,7 +1505,6 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
                 <div><strong>MBA:</strong> {normalizedMember.mba || "-"}</div>
                 <div><strong>English Proficiency:</strong> {normalizedMember.english_proficiency || normalizedMember.english || "-"}</div>
                 <div><strong>IT Skills:</strong> {normalizedMember.it_skills || "-"}</div>
-                <div><strong>Other Skills:</strong> {formatCommaSeparatedValue(normalizedMember.skills || normalizedMember.Skills)}</div>
               </div>
             )}
 
@@ -2530,7 +2523,33 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
           </div>
 
           {/* Footer */}
-          <div className="modal-footer">
+          <div className="modal-footer" style={{ alignItems: "center" }}>
+            <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+              <span style={{ fontSize: "13px", fontWeight: 700, color: "#334155", marginRight: "2px" }}>Tags:</span>
+              {memberTags.length === 0 ? (
+                <span style={{ fontSize: "13px", color: "#94a3b8" }}>No tags</span>
+              ) : (
+                <>
+                  {(showAllTags ? memberTags : memberTags.slice(0, 3)).map((tag) => (
+                    <span
+                      key={tag}
+                      style={{ padding: "3px 10px", borderRadius: "999px", background: "#f1f6d6", border: "1px solid #d9e49a", color: "#4a5a12", fontSize: "12px", fontWeight: 600, whiteSpace: "nowrap" }}
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                  {memberTags.length > 3 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllTags((open) => !open)}
+                      style={{ border: "none", background: "none", padding: "2px 4px", color: "#2563eb", fontSize: "12.5px", fontWeight: 600, cursor: "pointer" }}
+                    >
+                      {showAllTags ? "See less" : `See more (+${memberTags.length - 3})`}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
             <button className="btn-outline" onClick={onClose}>
               Close
             </button>

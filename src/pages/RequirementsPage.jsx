@@ -12,6 +12,7 @@ import {
 } from "react-icons/fa";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
 import SortArrow from "../components/SortArrow";
+import RecordPager from "../components/RecordPager";
 import {
   collection,
   collectionGroup,
@@ -208,6 +209,10 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   const [applicantCounts, setApplicantCounts] = useState({});
   const [selectedMemberIds, setSelectedMemberIds] = useState([]);
   const [selectedMember, setSelectedMember] = useState(null);
+  // Member-detail pager: the list the popup was opened from ({ list, index }),
+  // snapshotted at click time. Rows can repeat a member (one row per
+  // allocation) or lack an id (fallback records), so it moves by position.
+  const [memberDetailNav, setMemberDetailNav] = useState(null);
   const [allocationCity, setAllocationCity] = useState("");
   const [showCityPickerModal, setShowCityPickerModal] = useState(false);
   const [pickedCity, setPickedCity] = useState("");
@@ -568,6 +573,44 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     return filtered;
   }, [allAllocations, requirementsData, allocationTitleFilter, allocationCompanyFilter]);
 
+  /* Member record shown for each allocation row (falls back to the name/phone
+     saved on the allocation). Shared by the rows and the member-detail pager. */
+  const allocatedMemberRecords = useMemo(
+    () =>
+      allocatedMembers.map(
+        (alloc) =>
+          members.find((m) => m.id === alloc.userId) || {
+            name: alloc.name || "Unknown Member",
+            email: "—",
+            phone: alloc.phone,
+            designation: "—",
+          }
+      ),
+    [allocatedMembers, members]
+  );
+  const allAllocationMemberRecords = useMemo(
+    () =>
+      filteredAllAllocations.map(
+        (alloc) =>
+          members.find((m) => m.id === alloc.userId) || {
+            name: alloc.name || "Unknown",
+            phone: alloc.phone || "—",
+          }
+      ),
+    [filteredAllAllocations, members]
+  );
+
+  const openMemberDetail = (list, index) => {
+    setSelectedMember(list[index]);
+    setMemberDetailNav({ list, index });
+    setShowMemberDetailModal(true);
+  };
+  const goToMemberDetail = (index) => {
+    if (!memberDetailNav || index < 0 || index >= memberDetailNav.list.length) return;
+    setSelectedMember(memberDetailNav.list[index]);
+    setMemberDetailNav({ list: memberDetailNav.list, index });
+  };
+
   /* SEARCH + SORT + PAGINATED REQUIREMENTS */
   const displayedRequirements = useMemo(() => {
     let list = filteredRequirements.filter((r) => {
@@ -629,6 +672,29 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     }
     return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
   }, [groupBy, displayedRequirements]);
+
+  // Job-details pager: the current page in on-screen order (grouped order when
+  // grouping is on — a requirement in several groups counts once).
+  const jobNavRequirements = useMemo(() => {
+    if (!groupedRequirements) return displayedRequirements;
+    const seen = new Set();
+    const list = [];
+    for (const [, items] of groupedRequirements) {
+      for (const req of items) {
+        if (seen.has(req.id)) continue;
+        seen.add(req.id);
+        list.push(req);
+      }
+    }
+    return list;
+  }, [groupedRequirements, displayedRequirements]);
+  const jobNavIndex = selectedReq ? jobNavRequirements.findIndex((req) => req.id === selectedReq.id) : -1;
+  const goToJobDetails = (index) => {
+    const next = jobNavRequirements[index];
+    if (!next) return;
+    setSelectedReq(next);
+    setShowJobModal(true);
+  };
 
   const renderRequirementRow = (req) => {
     const liveCount = allocatedCounts[req.id] || 0;
@@ -1395,9 +1461,18 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                 style={{ width: 120, borderRadius: 16, marginBottom: 24, objectFit: "contain", boxShadow: "0 4px 10px rgba(0,0,0,0.1)" }}
               />
             )}
-            <h2 style={{ fontSize: "28px", marginBottom: "16px", color: "#1f2937" }}>
-              {getTypeLabel(selectedReq.type)}: {selectedReq.title}
-            </h2>
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "16px", marginBottom: "16px" }}>
+              <h2 style={{ fontSize: "28px", marginBottom: 0, color: "#1f2937" }}>
+                {getTypeLabel(selectedReq.type)}: {selectedReq.title}
+              </h2>
+              {/* Hidden while the Allocated Members / member popups sit on top. */}
+              <RecordPager
+                index={showAllocatedMembersModal || showMemberDetailModal ? -1 : jobNavIndex}
+                total={jobNavRequirements.length}
+                onPrev={() => goToJobDetails(jobNavIndex - 1)}
+                onNext={() => goToJobDetails(jobNavIndex + 1)}
+              />
+            </div>
             <p style={{ fontSize: "16px", color: "#4b5563", marginBottom: "8px" }}>
               <strong>Company:</strong> {selectedReq.company}
             </p>
@@ -1679,7 +1754,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                       {members.length === 0 ? "Loading members..." : "No members found matching filters."}
                     </p>
                   ) : (
-                    paginatedMembers.map((member) => (
+                    paginatedMembers.map((member, memberIndex) => (
                       <label
                         key={member.id}
                         style={{
@@ -1727,8 +1802,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            setSelectedMember(member);
-                            setShowMemberDetailModal(true);
+                            openMemberDetail(paginatedMembers, memberIndex);
                           }}
                           style={{
                             background: "#c2d45e",
@@ -2127,13 +2201,8 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
               {allocatedMembers.length === 0 ? (
                 <p style={{ textAlign: "center", padding: "60px", color: "#888", fontSize: "16px" }}>No members allocated yet.</p>
               ) : (
-                allocatedMembers.map((alloc) => {
-                  const member = members.find((m) => m.id === alloc.userId) || {
-                    name: alloc.name || "Unknown Member",
-                    email: "—",
-                    phone: alloc.phone,
-                    designation: "—",
-                  };
+                allocatedMembers.map((alloc, allocIndex) => {
+                  const member = allocatedMemberRecords[allocIndex];
                   return (
                     <div
                       key={alloc.id}
@@ -2160,10 +2229,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                       </div>
                       <div style={{ display: "flex", gap: "16px" }}>
                         <button
-                          onClick={() => {
-                            setSelectedMember(member);
-                            setShowMemberDetailModal(true);
-                          }}
+                          onClick={() => openMemberDetail(allocatedMemberRecords, allocIndex)}
                           style={{
                             background: "#c2d45e",
                             color: "#243014",
@@ -2449,12 +2515,9 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                         </tr>
                       </thead>
                       <tbody>
-                        {filtered.map((alloc) => {
+                        {filtered.map((alloc, allocIndex) => {
                           const job = requirementsData.find((j) => j.id === alloc.jobId);
-                          const member = members.find((m) => m.id === alloc.userId) || {
-                            name: alloc.name || "Unknown",
-                            phone: alloc.phone || "—",
-                          };
+                          const member = allAllocationMemberRecords[allocIndex];
                           return (
                             <tr key={alloc.id} style={{ backgroundColor: "white", boxShadow: "0 2px 10px rgba(0,0,0,0.05)", borderRadius: "12px" }}>
                               <td style={{ padding: "16px", borderTopLeftRadius: "12px", borderBottomLeftRadius: "12px" }}>
@@ -2480,10 +2543,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                               <td style={{ padding: "16px", borderTopRightRadius: "12px", borderBottomRightRadius: "12px" }}>
                                 <div style={{ display: "flex", gap: "12px" }}>
                                   <button
-                                    onClick={() => {
-                                      setSelectedMember(member);
-                                      setShowMemberDetailModal(true);
-                                    }}
+                                    onClick={() => openMemberDetail(allAllocationMemberRecords, allocIndex)}
                                     style={{
                                       background: "#c2d45e",
                                       color: "#243014",
@@ -2577,9 +2637,19 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            <h2 style={{ fontSize: "28px", marginBottom: "24px", color: "#1f2937" }}>
-              Member Details: <strong>{selectedMember.name}</strong>
-            </h2>
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "16px", marginBottom: "24px" }}>
+              <h2 style={{ fontSize: "28px", marginBottom: 0, color: "#1f2937" }}>
+                Member Details: <strong>{selectedMember.name}</strong>
+              </h2>
+              {memberDetailNav && (
+                <RecordPager
+                  index={memberDetailNav.index}
+                  total={memberDetailNav.list.length}
+                  onPrev={() => goToMemberDetail(memberDetailNav.index - 1)}
+                  onNext={() => goToMemberDetail(memberDetailNav.index + 1)}
+                />
+              )}
+            </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))", gap: "20px" }}>
               <div style={{ backgroundColor: "#f9fafb", padding: "16px", borderRadius: "12px" }}>

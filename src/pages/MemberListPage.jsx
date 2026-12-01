@@ -714,8 +714,13 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
 
   // Hand the detail modal (rendered in App) the Tag / Regional Partner actions,
   // which need this page's state and modals.
+  // The detail popup gets the members in the order shown (grouped order when
+  // grouping, else the full filtered + sorted list) for its ‹ 1 of N › arrows.
+  // Kept in a ref so opening a member does not re-render every visible row.
+  const memberNavListRef = useRef([]);
+  memberNavListRef.current = groupBy ? groupedFlatItems.filter((item) => item.__type !== "group") : sortedMembers;
   const openMemberDetail = useCallback(
-    (member) => onMemberClick(member, { openTagModal, openPartnerModal }),
+    (member) => onMemberClick(member, { openTagModal, openPartnerModal }, memberNavListRef.current),
     [onMemberClick, openTagModal, openPartnerModal]
   );
 

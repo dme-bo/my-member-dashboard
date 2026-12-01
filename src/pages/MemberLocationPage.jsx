@@ -8,6 +8,7 @@ import OdooSearchBar from "../components/OdooSearchBar";
 import OdooViewToolbar from "../components/OdooViewToolbar";
 import FavoritesMenu from "../components/FavoritesMenu";
 import TableLoadingSpinner from "../components/TableLoadingSpinner";
+import RecordPager from "../components/RecordPager";
 import { collection, db, getDocs } from "../firestoreClient";
 import useMemberFilters, { MEMBER_GROUP_BY_OPTIONS, getGroupLabels } from "../hooks/useMemberFilters";
 import { multiGroupLabels, groupByLabel } from '../utils/multiGroup';
@@ -350,6 +351,9 @@ const MapClusters = ({ members, focusBounds, recenterKey, onSelectCluster, onSel
 export default function MemberLocationPage({ memberRecords = [], membersLoading = false }) {
   const [selectedMember, setSelectedMember] = useState(null);
   const [selectedCluster, setSelectedCluster] = useState(null);
+  // Member-card pager: the cluster/group list the member was opened from.
+  // Empty when the member came from a single map marker (no pager then).
+  const [memberNavList, setMemberNavList] = useState([]);
   const [focusBounds, setFocusBounds] = useState(null);
   const [recenterKey, setRecenterKey] = useState(0);
   const bodyRef = useRef(null);
@@ -493,7 +497,19 @@ export default function MemberLocationPage({ memberRecords = [], membersLoading 
   useEffect(() => {
     setSelectedCluster(null);
     setSelectedMember(null);
+    setMemberNavList([]);
   }, [filteredMembers, groupBy]);
+
+  const memberNavIndex = selectedMember && memberNavList.length
+    ? memberNavList.findIndex((member) => member.id === selectedMember.id)
+    : -1;
+  // Same steps as clicking a row in the cluster list.
+  const goToNavMember = (index) => {
+    const next = memberNavList[index];
+    if (!next) return;
+    setSelectedMember(next);
+    setSelectedCluster(null);
+  };
 
   return (
     <div
@@ -1150,7 +1166,7 @@ export default function MemberLocationPage({ memberRecords = [], membersLoading 
               focusBounds={focusBounds}
               recenterKey={recenterKey}
               onSelectCluster={(c) => { setSelectedCluster(c); setSelectedMember(null); }}
-              onSelectMember={(m) => { setSelectedCluster(null); setSelectedMember(m); }}
+              onSelectMember={(m) => { setSelectedCluster(null); setSelectedMember(m); setMemberNavList([]); }}
               onClear={() => { setSelectedCluster(null); setSelectedMember(null); }}
             />
           </MapContainer>
@@ -1221,9 +1237,17 @@ export default function MemberLocationPage({ memberRecords = [], membersLoading 
                     <p>{selectedMember.category || "Member"}</p>
                   </div>
                 </div>
-                <button type="button" className="member-contact-close" onClick={() => setSelectedMember(null)} aria-label="Close member card">
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                  <RecordPager
+                    index={memberNavIndex}
+                    total={memberNavList.length}
+                    onPrev={() => goToNavMember(memberNavIndex - 1)}
+                    onNext={() => goToNavMember(memberNavIndex + 1)}
+                  />
+                  <button type="button" className="member-contact-close" onClick={() => setSelectedMember(null)} aria-label="Close member card">
+                    ×
+                  </button>
+                </div>
               </div>
               <div className="member-contact-card__body">
                 <div className="member-contact-row">
@@ -1288,6 +1312,7 @@ export default function MemberLocationPage({ memberRecords = [], membersLoading 
                     type="button"
                     className="cluster-member-item"
                     onClick={() => {
+                      setMemberNavList(selectedCluster.members);
                       setSelectedMember(member);
                       setSelectedCluster(null);
                     }}

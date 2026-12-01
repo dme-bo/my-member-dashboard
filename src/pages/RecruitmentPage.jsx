@@ -1,5 +1,5 @@
 // src/pages/RecruitmentPage.jsx
-import { useState, useEffect, useMemo, Fragment } from "react";
+import { useState, useEffect, useMemo, useCallback, Fragment } from "react";
 import {
   collection,
   db,
@@ -20,6 +20,7 @@ import { formatDateDDMMMYYYY } from "../utils/dateFormat";
 import SelectionActionMenu from "../components/SelectionActionMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
 import SortArrow from "../components/SortArrow";
+import RecordPager from "../components/RecordPager";
 import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
 
@@ -525,14 +526,41 @@ export default function RecruitmentPage() {
   );
 
   // Modal Handlers
-  const openModal = (candidate) => {
+  const openModal = useCallback((candidate) => {
     setSelectedCandidate(candidate);
     setActiveTab("personal");
     setNewNotesList([]);
     setSavedNotes([]);
-  };
+  }, []);
 
   const closeModal = () => setSelectedCandidate(null);
+
+  // "‹ 1 of N ›" in the detail popup steps through the records in the order shown
+  // on screen: every filtered+sorted record across all pages, or — with Group By —
+  // the rows of this page's expanded groups, top to bottom (each record once).
+  const navList = useMemo(() => {
+    if (!groupedRows) return filteredCandidates;
+    const seen = new Set();
+    const list = [];
+    for (const { items } of nestGroups(groupedRows, collapsedGroups.has)) {
+      for (const c of items || []) {
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        list.push(c);
+      }
+    }
+    return list;
+  }, [groupedRows, collapsedGroups, filteredCandidates]);
+  const navIndex = useMemo(
+    () => (selectedCandidate ? navList.findIndex((c) => c.id === selectedCandidate.id) : -1),
+    [navList, selectedCandidate]
+  );
+  const showPrevCandidate = useCallback(() => {
+    if (navIndex > 0) openModal(navList[navIndex - 1]);
+  }, [navIndex, navList, openModal]);
+  const showNextCandidate = useCallback(() => {
+    if (navIndex >= 0 && navIndex < navList.length - 1) openModal(navList[navIndex + 1]);
+  }, [navIndex, navList, openModal]);
 
   // Notes Handlers
   const addNewNote = () => {
@@ -1001,12 +1029,15 @@ export default function RecruitmentPage() {
                     Phone: {selectedCandidate.contact_number || "-"} | Profile: {selectedCandidate.profile || "-"}
                   </p>
                 </div>
-                <button
-                  onClick={closeModal}
-                  style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
-                >
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
+                  <RecordPager index={navIndex} total={navList.length} onPrev={showPrevCandidate} onNext={showNextCandidate} />
+                  <button
+                    onClick={closeModal}
+                    style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
 
               {/* Tabs */}

@@ -1,5 +1,5 @@
 // src/pages/TempStaffPage.jsx
-import { useState, useMemo, useEffect, useRef, Fragment } from "react";
+import { useState, useMemo, useEffect, useRef, useCallback, Fragment } from "react";
 import {
   collection,
   db,
@@ -21,6 +21,7 @@ import { formatDateDDMMMYYYY } from "../utils/dateFormat";
 import SelectionActionMenu from "../components/SelectionActionMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
 import SortArrow from "../components/SortArrow";
+import RecordPager from "../components/RecordPager";
 import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
 
@@ -392,14 +393,42 @@ export default function TempStaffPage() {
     setCurrentPage(1);
   };
 
-  const openModal = (member) => {
+  const openModal = useCallback((member) => {
     setSelectedMember(member);
     setActiveTab("personal");
     setNewNotesList([]);
     setSavedNotes([]);
-  };
+  }, []);
 
   const closeModal = () => setSelectedMember(null);
+
+  // "‹ 1 of N ›" in the detail popup steps through the records in the order shown
+  // on screen (current view: applications or coordinators): every filtered+sorted
+  // record across all pages, or — with Group By — the rows of this page's expanded
+  // groups, top to bottom (each record once).
+  const navList = useMemo(() => {
+    if (!groupedRows) return filteredAndSortedMembers;
+    const seen = new Set();
+    const list = [];
+    for (const { items } of nestGroups(groupedRows, collapsedGroups.has)) {
+      for (const item of items || []) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        list.push(item);
+      }
+    }
+    return list;
+  }, [groupedRows, collapsedGroups, filteredAndSortedMembers]);
+  const navIndex = useMemo(
+    () => (selectedMember ? navList.findIndex((item) => item.id === selectedMember.id) : -1),
+    [navList, selectedMember]
+  );
+  const showPrevMember = useCallback(() => {
+    if (navIndex > 0) openModal(navList[navIndex - 1]);
+  }, [navIndex, navList, openModal]);
+  const showNextMember = useCallback(() => {
+    if (navIndex >= 0 && navIndex < navList.length - 1) openModal(navList[navIndex + 1]);
+  }, [navIndex, navList, openModal]);
 
   const addNewNote = () => {
     setNewNotesList([
@@ -957,12 +986,15 @@ export default function TempStaffPage() {
                       : `Type: ${selectedMember.coordinator_type || "-"}`}
                   </p>
                 </div>
-                <button
-                  onClick={closeModal}
-                  style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
-                >
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
+                  <RecordPager index={navIndex} total={navList.length} onPrev={showPrevMember} onNext={showNextMember} />
+                  <button
+                    onClick={closeModal}
+                    style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
 
               {/* Tabs */}

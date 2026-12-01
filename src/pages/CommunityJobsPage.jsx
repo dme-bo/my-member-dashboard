@@ -21,6 +21,7 @@ import { formatDateText } from "../utils/dateFormat";
 import SelectionActionMenu from "../components/SelectionActionMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
 import SortArrow from "../components/SortArrow";
+import RecordPager from "../components/RecordPager";
 import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
 
@@ -338,6 +339,26 @@ export default function CommunityJobsPage() {
     setFormMode("view");
     setShowFormModal(true);
   };
+
+  // View-popup pager: the on-screen order (grouped order on the current page
+  // when grouping is on — a post in several groups counts once — otherwise
+  // the whole filtered + sorted list).
+  const viewNavJobs = useMemo(() => {
+    if (!groupedJobs) return filteredJobs;
+    const seen = new Set();
+    const list = [];
+    for (const [, items] of groupedJobs) {
+      for (const job of items) {
+        if (seen.has(job.id)) continue;
+        seen.add(job.id);
+        list.push(job);
+      }
+    }
+    return list;
+  }, [groupedJobs, filteredJobs]);
+  const viewNavIndex = formMode === "view" && editingId ? viewNavJobs.findIndex((job) => job.id === editingId) : -1;
+  const viewPrevJob = () => { if (viewNavIndex > 0) openViewForm(viewNavJobs[viewNavIndex - 1]); };
+  const viewNextJob = () => { if (viewNavIndex >= 0 && viewNavIndex < viewNavJobs.length - 1) openViewForm(viewNavJobs[viewNavIndex + 1]); };
 
   const closeFormModal = () => {
     setShowFormModal(false);
@@ -836,9 +857,14 @@ export default function CommunityJobsPage() {
                 {formMode === "edit" && "Edit Community Job Post"}
                 {formMode === "view" && "Community Job Post"}
               </h2>
-              <button onClick={closeFormModal} style={{ background: "none", border: "none", cursor: "pointer", color: "#6b7280", fontSize: "20px" }}>
-                <FaTimes />
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+                {formMode === "view" && (
+                  <RecordPager index={viewNavIndex} total={viewNavJobs.length} onPrev={viewPrevJob} onNext={viewNextJob} />
+                )}
+                <button onClick={closeFormModal} style={{ background: "none", border: "none", cursor: "pointer", color: "#6b7280", fontSize: "20px" }}>
+                  <FaTimes />
+                </button>
+              </div>
             </div>
 
             <CommunityJobFields form={form} updateField={updateField} readOnly={formMode === "view"} />

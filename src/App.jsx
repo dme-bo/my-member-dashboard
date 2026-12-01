@@ -116,6 +116,16 @@ function Layout() {
   const location = useLocation();
   const [selectedMember, setSelectedMember]   = useState(null);
   const [memberActions, setMemberActions]     = useState(null); // Tag / Regional Partner handlers from MemberListPage
+  // The list the member detail popup was opened from (for its ‹ 1 of N › arrows)
+  // and the tab it is on, kept while moving between members.
+  const [memberNavList, setMemberNavList]     = useState(null);
+  const [memberTab, setMemberTab]             = useState("personal");
+  const openMember = (member, actions, list) => {
+    setSelectedMember(member);
+    setMemberActions(actions || null);
+    setMemberNavList(Array.isArray(list) && list.length ? list : null);
+    setMemberTab("personal");
+  };
   const [expandedMenu,   setExpandedMenu]     = useState(null);
   const [memberRecords,  setMemberRecords]    = useState([]);
   const [membersLoading, setMembersLoading]   = useState(true);
@@ -220,7 +230,7 @@ function Layout() {
               element={
                 <ErrorBoundary>
                   <DashboardPage
-                    onMemberClick={setSelectedMember}
+                    onMemberClick={(member, list) => openMember(member, null, list)}
                     memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                     filterData={memberFilterData}
@@ -234,10 +244,7 @@ function Layout() {
               element={
                 <ErrorBoundary>
                   <MemberListPage
-                    onMemberClick={(member, actions) => {
-                      setSelectedMember(member);
-                      setMemberActions(actions || null);
-                    }}
+                    onMemberClick={openMember}
                     memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                     filterData={memberFilterData}
@@ -380,9 +387,21 @@ function Layout() {
         <ErrorBoundary>
           <Suspense fallback={null}>
           <MemberDetailModal
+            key={selectedMember.id}
             member={selectedMember}
             memberRecords={visibleMemberRecords}
-            onClose={() => { setSelectedMember(null); setMemberActions(null); }}
+            initialTab={memberTab}
+            onTabChange={setMemberTab}
+            pager={(() => {
+              const index = memberNavList ? memberNavList.findIndex((m) => m.id === selectedMember.id) : -1;
+              return {
+                index,
+                total: memberNavList?.length || 0,
+                onPrev: () => index > 0 && setSelectedMember(memberNavList[index - 1]),
+                onNext: () => index >= 0 && index < memberNavList.length - 1 && setSelectedMember(memberNavList[index + 1]),
+              };
+            })()}
+            onClose={() => { setSelectedMember(null); setMemberActions(null); setMemberNavList(null); }}
             onOpenTag={memberActions ? () => memberActions.openTagModal(selectedMember) : undefined}
             onOpenPartner={memberActions ? () => memberActions.openPartnerModal(selectedMember) : undefined}
           />

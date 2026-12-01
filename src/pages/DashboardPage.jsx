@@ -1775,7 +1775,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
                       onRowClick: onMemberClick
                         ? (member) => {
                             setRawDataView(null);
-                            onMemberClick(member);
+                            onMemberClick(member, searchedRawRows);
                           }
                         : null,
                     }}

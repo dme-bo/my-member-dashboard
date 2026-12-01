@@ -354,6 +354,19 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   const activePage = Math.min(currentPage, totalPages);
   const pageRows = orderedSessions.slice((activePage - 1) * pageSize, activePage * pageSize);
+  // Detail-popup pager: every scheduled session in on-screen order (across
+  // pages and groups). Unscheduled workshop rows (__workshop) open the
+  // schedule flow instead of the detail popup, so they are skipped.
+  const detailNavSessions = orderedSessions.filter((session) => !session.__workshop);
+  const detailNavIndex = detailSessionId ? detailNavSessions.findIndex((session) => session.id === detailSessionId) : -1;
+  const goToDetailSession = (nextIndex, tab) => {
+    const next = detailNavSessions[nextIndex];
+    if (!next) return;
+    setDetailTab(tab || "overview");
+    setDetailApplicants([]);
+    setDetailPresentIds([]);
+    setDetailSessionId(next.id);
+  };
   const rangeStart = totalItems ? (activePage - 1) * pageSize + 1 : 0;
   const rangeEnd = Math.min(activePage * pageSize, totalItems);
 
@@ -2520,6 +2533,7 @@ Please don't miss it — we look forward to your participation!`;
 
       {detailSessionId && sessions.find((item) => item.id === detailSessionId) && (
         <WorkshopDetailModal
+          key={detailSessionId}
           session={sessions.find((item) => item.id === detailSessionId)}
           completed={getSessionStatus(sessions.find((item) => item.id === detailSessionId)) === "Completed"}
           members={allMembers}
@@ -2540,6 +2554,12 @@ Please don't miss it — we look forward to your participation!`;
           onEditDetails={openScheduleModal}
           onEmailTeam={handleSendTeamEmail}
           sendingTeamEmail={sendingEmail}
+          pager={{
+            index: detailNavIndex,
+            total: detailNavSessions.length,
+            onPrev: (tab) => goToDetailSession(detailNavIndex - 1, tab),
+            onNext: (tab) => goToDetailSession(detailNavIndex + 1, tab),
+          }}
         />
       )}
 

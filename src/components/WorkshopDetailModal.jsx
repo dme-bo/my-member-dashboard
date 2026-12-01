@@ -16,6 +16,7 @@ import WorkshopDocumentsTab from "./WorkshopDocumentsTab";
 import useConfirm from "./useConfirm";
 import TraineeFeedbackTab from "./TraineeFeedbackTab";
 import ManualReminderCard from "./ManualReminderCard";
+import RecordPager from "./RecordPager";
 
 const TABS = [
   { id: "overview", label: "Overview" },
@@ -66,7 +67,7 @@ const workshopFeedbackLink = (workshopId) => `${MEMBER_APP_BASE}/feedback/${work
 
 const cleanTime =(time) => (time && time !== "-" ? time : "");
 
-export default function WorkshopDetailModal({ session, completed, members, registered = [], presentIds = [], initialTab = "overview", onClose, onPatch, onEditDetails, onEmailTeam, onDocumentAdded, sendingTeamEmail = false }) {
+export default function WorkshopDetailModal({ session, completed, members, registered = [], presentIds = [], initialTab = "overview", onClose, onPatch, onEditDetails, onEmailTeam, onDocumentAdded, sendingTeamEmail = false, pager = null }) {
   const [tab, setTab] = useState(initialTab);
   const [confirm, confirmDialog] = useConfirm();
   const [busy, setBusy] = useState(false);
@@ -362,7 +363,9 @@ export default function WorkshopDetailModal({ session, completed, members, regis
         .wsd-badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; margin-left: 10px; vertical-align: middle; }
         .wsd-badge.upcoming { background: #fff4e5; color: #b45309; }
         .wsd-badge.completed { background: #dcfce7; color: #15803d; }
-        .wsd-head-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+        .wsd-head-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; flex-shrink: 0; justify-content: flex-end; }
+        .wsd-head > div:first-child { min-width: 0; }
+        @media (max-width: 900px) { .wsd-head-actions { flex-wrap: wrap; flex-shrink: 1; } }
         .wsd-btn.copied { border-color: #15803d; color: #15803d; }
         .wsd-close { border: none; background: none; cursor: pointer; color: #64748b; font-size: 18px; padding: 4px; }
         .wsd-tabs { display: flex; gap: 4px; padding: 0 24px; border-bottom: 1px solid #e5eaf1; background: #f8fafc; }
@@ -437,6 +440,15 @@ export default function WorkshopDetailModal({ session, completed, members, regis
                   {copied === "feedback" ? "Copied!" : "Copy feedback link"}
                 </button>
               </>
+            )}
+            {/* pager.onPrev/onNext get the open tab so the next record opens on it too. */}
+            {pager && (
+              <RecordPager
+                index={pager.index}
+                total={pager.total}
+                onPrev={() => pager.onPrev(tab)}
+                onNext={() => pager.onNext(tab)}
+              />
             )}
             <button type="button" className="wsd-close" onClick={onClose} aria-label="Close">
               <FaTimes />

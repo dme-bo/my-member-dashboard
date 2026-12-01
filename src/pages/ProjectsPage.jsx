@@ -1,5 +1,5 @@
 // src/pages/ProjectsPage.jsx
-import { useState, useEffect, useMemo, Fragment } from "react";
+import { useState, useEffect, useMemo, useCallback, Fragment } from "react";
 import {
   collection,
   db,
@@ -20,6 +20,7 @@ import { formatDateDDMMMYYYY } from "../utils/dateFormat";
 import SelectionActionMenu from "../components/SelectionActionMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
 import SortArrow from "../components/SortArrow";
+import RecordPager from "../components/RecordPager";
 import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
 
@@ -339,14 +340,41 @@ export default function ProjectsPage() {
   }, [selectedApp, activeTab]);
 
   // Modal Handlers
-  const openModal = (app) => {
+  const openModal = useCallback((app) => {
     setSelectedApp(app);
     setActiveTab("personal");
     setNewNotesList([]);
     setSavedNotes([]);
-  };
+  }, []);
 
   const closeModal = () => setSelectedApp(null);
+
+  // "‹ 1 of N ›" in the detail popup steps through the records in the order shown
+  // on screen: every filtered+sorted record across all pages, or — with Group By —
+  // the rows of this page's expanded groups, top to bottom (each record once).
+  const navList = useMemo(() => {
+    if (!groupedRows) return filteredApplications;
+    const seen = new Set();
+    const list = [];
+    for (const { items } of nestGroups(groupedRows, collapsedGroups.has)) {
+      for (const app of items || []) {
+        if (seen.has(app.id)) continue;
+        seen.add(app.id);
+        list.push(app);
+      }
+    }
+    return list;
+  }, [groupedRows, collapsedGroups, filteredApplications]);
+  const navIndex = useMemo(
+    () => (selectedApp ? navList.findIndex((app) => app.id === selectedApp.id) : -1),
+    [navList, selectedApp]
+  );
+  const showPrevApp = useCallback(() => {
+    if (navIndex > 0) openModal(navList[navIndex - 1]);
+  }, [navIndex, navList, openModal]);
+  const showNextApp = useCallback(() => {
+    if (navIndex >= 0 && navIndex < navList.length - 1) openModal(navList[navIndex + 1]);
+  }, [navIndex, navList, openModal]);
 
   const addNewNote = () => {
     setNewNotesList(prev => [...prev, {
@@ -813,12 +841,15 @@ export default function ProjectsPage() {
                     Phone: {selectedApp.phone_number || "-"} | City: {selectedApp.city || "-"}
                   </p>
                 </div>
-                <button
-                  onClick={closeModal}
-                  style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
-                >
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
+                  <RecordPager index={navIndex} total={navList.length} onPrev={showPrevApp} onNext={showNextApp} />
+                  <button
+                    onClick={closeModal}
+                    style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
 
               {/* Tabs */}

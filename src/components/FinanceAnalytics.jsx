@@ -524,7 +524,7 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
               itemCount={items.length}
               itemSize={ROW_HEIGHT}
               itemKey={(index, data) => data.items[index].id}
-              itemData={{ items, onRowClick: (member) => onMemberClick?.(member), gridTemplate }}
+              itemData={{ items, onRowClick: (member) => onMemberClick?.(member, items.filter((row) => !row.__group && row.member).map((row) => row.member)), gridTemplate }}
             >
               {TableRow}
             </TableList>

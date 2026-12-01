@@ -1,5 +1,5 @@
 // src/pages/PartnerAgentListPage.jsx
-import { useState, useEffect, useMemo, Fragment } from "react";
+import { useState, useEffect, useMemo, useCallback, Fragment } from "react";
 import {
   collection,
   db,
@@ -17,6 +17,7 @@ import FilterAccordionList from "../components/FilterAccordionList";
 import { formatDateDDMMMYYYY, formatDateText } from "../utils/dateFormat";
 import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
+import RecordPager from "../components/RecordPager";
 
 const AGENT_FILTER_LABELS = { city: "City", district: "District", state: "State", rating: "Rating" };
 const AGENT_GROUP_BY_OPTIONS = [
@@ -246,14 +247,41 @@ export default function PartnerAgentListPage() {
   }, [selectedAgent, activeTab]);
 
   // Modal Handlers
-  const openModal = (agent) => {
+  const openModal = useCallback((agent) => {
     setSelectedAgent(agent);
     setActiveTab("personal");
     setNewNotesList([]);
     setSavedNotes([]);
-  };
+  }, []);
 
   const closeModal = () => setSelectedAgent(null);
+
+  // "‹ 1 of N ›" in the detail popup steps through the records in the order shown
+  // on screen: every filtered+sorted record across all pages, or — with Group By —
+  // the rows of this page's expanded groups, top to bottom (each record once).
+  const navList = useMemo(() => {
+    if (!groupedRows) return filteredAgents;
+    const seen = new Set();
+    const list = [];
+    for (const { items } of nestGroups(groupedRows, collapsedGroups.has)) {
+      for (const agent of items || []) {
+        if (seen.has(agent.id)) continue;
+        seen.add(agent.id);
+        list.push(agent);
+      }
+    }
+    return list;
+  }, [groupedRows, collapsedGroups, filteredAgents]);
+  const navIndex = useMemo(
+    () => (selectedAgent ? navList.findIndex((agent) => agent.id === selectedAgent.id) : -1),
+    [navList, selectedAgent]
+  );
+  const showPrevAgent = useCallback(() => {
+    if (navIndex > 0) openModal(navList[navIndex - 1]);
+  }, [navIndex, navList, openModal]);
+  const showNextAgent = useCallback(() => {
+    if (navIndex >= 0 && navIndex < navList.length - 1) openModal(navList[navIndex + 1]);
+  }, [navIndex, navList, openModal]);
 
   const addNewNote = () => {
     setNewNotesList(prev => [...prev, {
@@ -607,12 +635,15 @@ export default function PartnerAgentListPage() {
                     Phone: {selectedAgent.phone_number || "-"} | Email: {selectedAgent.email || "-"}
                   </p>
                 </div>
-                <button
-                  onClick={closeModal}
-                  style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
-                >
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
+                  <RecordPager index={navIndex} total={navList.length} onPrev={showPrevAgent} onNext={showNextAgent} />
+                  <button
+                    onClick={closeModal}
+                    style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
 
               {/* Tabs */}
