@@ -167,6 +167,43 @@ function RequirementCard({ req, allocatedCount, applicantCount, onViewDetails, o
   );
 }
 
+// [{ city, count }] sorted by name; blanks counted as "No city".
+const cityCounts = (cities) => {
+  const counts = new Map();
+  cities.forEach((city) => {
+    const key = city || "";
+    counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  return [...counts]
+    .map(([city, count]) => ({ city, count }))
+    .sort((a, b) => (a.city === "" ? 1 : b.city === "" ? -1 : a.city.localeCompare(b.city)));
+};
+
+// City filter value meaning "the cities that match the page search".
+const SEARCH_CITIES = "__search__";
+const normCity = (city) => String(city || "").trim().toLowerCase();
+
+// "City: [All cities (12) ▾]" filter used inside the requirement popups.
+function CityFilterSelect({ options, value, onChange, total, label = "City", searchOption = null }) {
+  if (options.length < 2 && !searchOption) return null; // nothing to filter with a single city
+  return (
+    <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "13px", fontWeight: 600, color: "#334155" }}>
+      {label}:
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        style={{ padding: "7px 10px", borderRadius: "8px", border: "1px solid #cbd5e1", background: "#fff", fontSize: "13px", minWidth: "190px", cursor: "pointer" }}
+      >
+        <option value="">All cities ({total})</option>
+        {searchOption && <option value={SEARCH_CITIES}>{searchOption.label} ({searchOption.count})</option>}
+        {options.map(({ city, count }) => (
+          <option key={city || "__none"} value={city}>{city || "No city"} ({count})</option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 export default function RequirementsPage({ memberRecords: propMembers = [], membersLoading: propLoading = false }) {
   const [requirementsData, setRequirementsData] = useState([]);
   const [members, setMembers] = useState([]);
@@ -206,7 +243,11 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   const [applicants, setApplicants] = useState([]);
   const [applicantsLoading, setApplicantsLoading] = useState(false);
   const [selectedApplicant, setSelectedApplicant] = useState(null);
+  // City filters inside the Allocated Members and Applicants popups ("" = all cities)
+  const [allocatedCityFilter, setAllocatedCityFilter] = useState("");
+  const [applicantsCityFilter, setApplicantsCityFilter] = useState("");
   const [applicantCounts, setApplicantCounts] = useState({});
+  const [applicantCitiesByReq, setApplicantCitiesByReq] = useState({}); // reqId -> [applied city (lowercase)]
   const [selectedMemberIds, setSelectedMemberIds] = useState([]);
   const [selectedMember, setSelectedMember] = useState(null);
   // Member-detail pager: the list the popup was opened from ({ list, index }),
@@ -588,6 +629,63 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
       ),
     [allocatedMembers, members]
   );
+  // Allocated Members popup rows with their city (the city allocated for, else the member's city).
+  const allocatedRows = useMemo(
+    () =>
+      allocatedMembers.map((alloc, index) => {
+        const member = allocatedMemberRecords[index];
+        return { alloc, member, city: String(alloc.city || member?.city || "").trim() };
+      }),
+    [allocatedMembers, allocatedMemberRecords]
+  );
+  const allocatedCityOptions = useMemo(() => cityCounts(allocatedRows.map((row) => row.city)), [allocatedRows]);
+  const selectedReqCities = useMemo(
+    () => {
+      const term = requirementsSearchTerm.trim().toLowerCase();
+      if (!term || !(selectedReq?.locationList?.length > 1)) return null;
+      const hits = selectedReq.locationList.filter((city) => normCity(city).includes(term));
+      return hits.length ? new Set(hits.map(normCity)) : null;
+    },
+    [selectedReq, requirementsSearchTerm]
+  );
+  const visibleAllocatedRows = useMemo(
+    () =>
+      allocatedCityFilter === SEARCH_CITIES
+        ? allocatedRows.filter((row) => selectedReqCities?.has(normCity(row.city)))
+        : allocatedCityFilter
+          ? allocatedRows.filter((row) => row.city === allocatedCityFilter)
+          : allocatedRows,
+    [allocatedRows, allocatedCityFilter, selectedReqCities]
+  );
+  const allocatedSearchOption = selectedReqCities
+    ? { label: `Matching “${requirementsSearchTerm.trim()}”`, count: allocatedRows.filter((row) => selectedReqCities.has(normCity(row.city))).length }
+    : null;
+  const visibleAllocatedMembers = useMemo(() => visibleAllocatedRows.map((row) => row.member), [visibleAllocatedRows]);
+
+  // Applicants popup: the city applied for, else the member's city.
+  const applicantCityOf = (app) =>
+    String(app.applied_city || app.profile?.city || members.find((m) => m.id === app.userId)?.city || "").trim();
+  const applicantCityOptions = useMemo(
+    () => cityCounts(applicants.map(applicantCityOf)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [applicants, members]
+  );
+  const applicantsReqCities = (() => {
+    const term = requirementsSearchTerm.trim().toLowerCase();
+    if (!term || !(applicantsReq?.locationList?.length > 1)) return null;
+    const hits = applicantsReq.locationList.filter((city) => normCity(city).includes(term));
+    return hits.length ? new Set(hits.map(normCity)) : null;
+  })();
+  const visibleApplicants =
+    applicantsCityFilter === SEARCH_CITIES
+      ? applicants.filter((app) => applicantsReqCities?.has(normCity(applicantCityOf(app))))
+      : applicantsCityFilter
+        ? applicants.filter((app) => applicantCityOf(app) === applicantsCityFilter)
+        : applicants;
+  const applicantsSearchOption = applicantsReqCities
+    ? { label: `Matching “${requirementsSearchTerm.trim()}”`, count: applicants.filter((app) => applicantsReqCities.has(normCity(applicantCityOf(app)))).length }
+    : null;
+
   const allAllocationMemberRecords = useMemo(
     () =>
       filteredAllAllocations.map(
@@ -610,6 +708,27 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     setSelectedMember(memberDetailNav.list[index]);
     setMemberDetailNav({ list: memberDetailNav.list, index });
   };
+
+  /* LOCATION FOCUS — when the search text matches cities of a multi-city
+     requirement, its applicant / allocation counts (and the lists opened from
+     it) cover only those cities. Single-city requirements are unaffected. */
+  const locationTerm = requirementsSearchTerm.trim().toLowerCase();
+  const matchedCitiesFor = (req) => {
+    if (!locationTerm || !req || !(req.locationList?.length > 1)) return null;
+    const hits = req.locationList.filter((city) => normCity(city).includes(locationTerm));
+    return hits.length ? new Set(hits.map(normCity)) : null;
+  };
+  const allocatedCountFor = (req) => {
+    const cities = matchedCitiesFor(req);
+    if (!cities) return allocatedCounts[req.id] || 0;
+    return allAllocations.filter((alloc) => alloc.jobId === req.id && cities.has(normCity(alloc.city))).length;
+  };
+  const applicantCountFor = (req) => {
+    const cities = matchedCitiesFor(req);
+    if (!cities) return applicantCounts[req.id] || 0;
+    return (applicantCitiesByReq[req.id] || []).filter((city) => cities.has(city)).length;
+  };
+  const locationFocusActive = Boolean(locationTerm) && requirementsData.some((req) => matchedCitiesFor(req));
 
   /* SEARCH + SORT + PAGINATED REQUIREMENTS */
   const displayedRequirements = useMemo(() => {
@@ -637,14 +756,15 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
       company: (r) => r.company,
       location: (r) => r.location,
       salary: (r) => r.salary,
-      allocated: (r) => allocatedCounts[r.id] || 0,
-      applicants: (r) => applicantCounts[r.id] || 0,
+      allocated: (r) => allocatedCountFor(r),
+      applicants: (r) => applicantCountFor(r),
       status: (r) => (r.status === "active" ? "Open" : "Closed"),
     });
 
     const start = (requirementsCurrentPage - 1) * requirementsPageSize;
     return list.slice(start, start + requirementsPageSize);
-  }, [filteredRequirements, requirementsSearchTerm, reqSort, allocatedCounts, applicantCounts, requirementsCurrentPage, requirementsPageSize]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filteredRequirements, requirementsSearchTerm, reqSort, allocatedCounts, applicantCounts, applicantCitiesByReq, allAllocations, requirementsCurrentPage, requirementsPageSize]);
 
   const handleReqSort = (key) => {
     toggleReqSort(key);
@@ -697,8 +817,8 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   };
 
   const renderRequirementRow = (req) => {
-    const liveCount = allocatedCounts[req.id] || 0;
-    const appCount = applicantCounts[req.id] || 0;
+    const liveCount = allocatedCountFor(req);
+    const appCount = applicantCountFor(req);
     return (
       <tr key={req.id} className={selectedReqIds.includes(req.id) ? "req-row is-selected" : "req-row"}>
         <td className="req-td">
@@ -762,21 +882,22 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     const loadCounts = async () => {
       try {
         const counts = {};
+        const cities = {};
+        const addApplicant = (d) => {
+          const id = d.id; // document ID is the job / project ID
+          counts[id] = (counts[id] || 0) + 1;
+          (cities[id] = cities[id] || []).push(normCity(d.data()?.applied_city));
+        };
 
         // jobs_applied: document ID = job ID (e.g. users/{uid}/jobs_applied/JzFVwQp)
         const jobSnap = await getDocs(collectionGroup(db, "jobs_applied"));
-        jobSnap.docs.forEach((d) => {
-          const id = d.id; // document ID is the job ID
-          counts[id] = (counts[id] || 0) + 1;
-        });
+        jobSnap.docs.forEach(addApplicant);
 
         // projects_applied: document ID = project ID (same pattern)
         const projSnap = await getDocs(collectionGroup(db, "projects_applied"));
-        projSnap.docs.forEach((d) => {
-          const id = d.id;
-          counts[id] = (counts[id] || 0) + 1;
-        });
+        projSnap.docs.forEach(addApplicant);
         setApplicantCounts(counts);
+        setApplicantCitiesByReq(cities);
       } catch (err) {
         console.error("Error loading applicant counts:", err);
       }
@@ -788,6 +909,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   const fetchApplicants = async (req) => {
     setApplicantsReq(req);
     setApplicants([]);
+    setApplicantsCityFilter(matchedCitiesFor(req) ? SEARCH_CITIES : "");
     setSelectedApplicant(null);
     setApplicantsLoading(true);
     setShowApplicantsModal(true);
@@ -876,7 +998,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
       Company: req.company,
       Location: req.location,
       Compensation: req.salary,
-      Allocated: allocatedCounts[req.id] || 0,
+      Allocated: allocatedCountFor(req),
       Status: req.status === "active" ? "Open" : "Closed",
       PostedOn: formatDateText(req.postedOn, "—"),
     }));
@@ -1247,6 +1369,12 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
             </div>
           </div>
 
+          {locationFocusActive && (
+            <div style={{ fontSize: "12.5px", color: "#4a5a12", background: "#f1f6d6", border: "1px solid #d9e49a", borderRadius: "8px", padding: "6px 12px", margin: "6px 0 2px", display: "inline-block" }}>
+              📍 Applicants and allocations are counted only for locations matching “{requirementsSearchTerm.trim()}”.
+            </div>
+          )}
+
           {/* Row 3: actions left, pager + view toggle right */}
           <div className="req-meta-row">
             <SelectionActionMenu count={selectedReqIds.length} onExport={exportSelectedToCSV} onClear={() => setSelectedReqIds([])} />
@@ -1342,8 +1470,8 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                         <RequirementCard
                           key={req.id}
                           req={req}
-                          allocatedCount={allocatedCounts[req.id] || 0}
-                          applicantCount={applicantCounts[req.id] || 0}
+                          allocatedCount={allocatedCountFor(req)}
+                          applicantCount={applicantCountFor(req)}
                           onViewDetails={() => { setSelectedReq(req); setShowJobModal(true); }}
                           onViewApplicants={() => fetchApplicants(req)}
                         />
@@ -1357,8 +1485,8 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                     <RequirementCard
                       key={req.id}
                       req={req}
-                      allocatedCount={allocatedCounts[req.id] || 0}
-                      applicantCount={applicantCounts[req.id] || 0}
+                      allocatedCount={allocatedCountFor(req)}
+                      applicantCount={applicantCountFor(req)}
                       onViewDetails={() => { setSelectedReq(req); setShowJobModal(true); }}
                       onViewApplicants={() => fetchApplicants(req)}
                     />
@@ -1554,7 +1682,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                 </button>
               )}
               <button
-                onClick={() => setShowAllocatedMembersModal(true)}
+                onClick={() => { setAllocatedCityFilter(matchedCitiesFor(selectedReq) ? SEARCH_CITIES : ""); setShowAllocatedMembersModal(true); }}
                 style={{
                   padding: "12px 24px",
                   backgroundColor: "#c2d45e",
@@ -1565,7 +1693,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                   cursor: "pointer",
                 }}
               >
-                Allocated Members ({allocatedMembers.length})
+                Allocated Members ({matchedCitiesFor(selectedReq) ? allocatedCountFor(selectedReq) : allocatedMembers.length})
               </button>
               <button
                 onClick={() => setShowJobModal(false)}
@@ -2183,10 +2311,20 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                 </button>
               )}
             </div>
-            <p style={{ fontSize: "16px", color: "#4b5563", marginBottom: "24px" }}>
+            <p style={{ fontSize: "16px", color: "#4b5563", marginBottom: allocatedCityOptions.length > 1 ? "14px" : "24px" }}>
               <strong>Company:</strong> {selectedReq.company} | <strong>Location:</strong>{" "}
               <span title={selectedReq.location}>{formatLocationSummary(selectedReq.location, selectedReq.locationList)}</span>
             </p>
+            {(allocatedCityOptions.length > 1 || allocatedSearchOption) && (
+              <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap", marginBottom: "16px" }}>
+                <CityFilterSelect options={allocatedCityOptions} value={allocatedCityFilter} onChange={setAllocatedCityFilter} total={allocatedRows.length} searchOption={allocatedSearchOption} />
+                {allocatedCityFilter && (
+                  <span style={{ fontSize: "13px", color: "#64748b" }}>
+                    Showing {visibleAllocatedRows.length} of {allocatedRows.length}
+                  </span>
+                )}
+              </div>
+            )}
 
             <div
               style={{
@@ -2201,8 +2339,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
               {allocatedMembers.length === 0 ? (
                 <p style={{ textAlign: "center", padding: "60px", color: "#888", fontSize: "16px" }}>No members allocated yet.</p>
               ) : (
-                allocatedMembers.map((alloc, allocIndex) => {
-                  const member = allocatedMemberRecords[allocIndex];
+                visibleAllocatedRows.map(({ alloc, member, city }, allocIndex) => {
                   return (
                     <div
                       key={alloc.id}
@@ -2225,11 +2362,12 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                         <br />
                         <small style={{ color: "#6b7280", fontSize: "14px" }}>
                           Email: {member.email} | Phone: {member.phone} | Role: {member.designation}
+                          {city ? <> | City: <strong style={{ color: "#334155" }}>{city}</strong></> : null}
                         </small>
                       </div>
                       <div style={{ display: "flex", gap: "16px" }}>
                         <button
-                          onClick={() => openMemberDetail(allocatedMemberRecords, allocIndex)}
+                          onClick={() => openMemberDetail(visibleAllocatedMembers, allocIndex)}
                           style={{
                             background: "#c2d45e",
                             color: "#243014",
@@ -2887,7 +3025,16 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                     <p style={{ margin: 0, fontSize: "15px" }}>No applicants yet</p>
                   </div>
                 ) : (
-                  applicants.map((app, idx) => {
+                  <>
+                  {(applicantCityOptions.length > 1 || applicantsSearchOption) && (
+                    <div style={{ position: "sticky", top: 0, zIndex: 1, background: "#f8fafc", borderBottom: "1px solid #e5e7eb", padding: "10px 18px", display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                      <CityFilterSelect options={applicantCityOptions} value={applicantsCityFilter} onChange={(city) => { setApplicantsCityFilter(city); setSelectedApplicant(null); }} total={applicants.length} searchOption={applicantsSearchOption} />
+                      {applicantsCityFilter && (
+                        <span style={{ fontSize: "12.5px", color: "#64748b" }}>Showing {visibleApplicants.length} of {applicants.length}</span>
+                      )}
+                    </div>
+                  )}
+                  {visibleApplicants.map((app, idx) => {
                     const form = app.parsedForm ?? {};
                     const profile = app.profile ?? members.find((m) => m.id === app.userId);
                     const name = form.personalInfo?.fullName ?? profile?.name ?? app.userId ?? `Applicant #${idx + 1}`;
@@ -2928,7 +3075,8 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                         )}
                       </div>
                     );
-                  })
+                  })}
+                  </>
                 )}
               </div>
 
