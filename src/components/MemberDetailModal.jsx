@@ -19,7 +19,7 @@ import {
 } from "../firestoreClient";
 import { normalizeMemberRecord, getMemberName, getMemberPhone, getMemberEmail, getMemberCategory, parseMemberDate } from "../utils/memberFields";
 import SkeletonLoader from "./SkeletonLoader";
-import { formatDateDDMMMYYYY, formatDateText } from "../utils/dateFormat";
+import { formatDateDDMMMYYYY, formatDateText, formatDateTimeDDMMMYYYY } from "../utils/dateFormat";
 
 // Projects run by TCS are filed under projectsmaster like any other project,
 // but applicants should see them as a TCS application, not a generic one —
@@ -113,6 +113,8 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
   const [attendedWorkshopIds, setAttendedWorkshopIds] = useState(() => new Set());
   // workshops marked present that the member did not register for (added by hand)
   const [attendedExtras, setAttendedExtras] = useState([]);
+  // feedback this member submitted for workshops (workshopsmaster/{id}/feedback/{userId})
+  const [workshopFeedback, setWorkshopFeedback] = useState([]);
   // which Journey Summary items are expanded to show their details
   const [openJourneyItems, setOpenJourneyItems] = useState(() => new Set());
   const [applicationsLoading, setApplicationsLoading] = useState(false);
@@ -480,6 +482,44 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
         setAppliedWorkshops(workshops);
         setAttendedWorkshopIds(attended);
         const appliedIds = new Set(workshops.map((w) => w.id));
+        // Workshop feedback the member submitted in the member app.
+        try {
+          const feedbackSnap = await getDocs(collectionGroup(db, "feedback"));
+          const mine = feedbackSnap.docs.filter((d) => {
+            if (d.ref.parent?.parent?.parent?.id !== "workshopsmaster") return false;
+            const refPath = d.data()?.user_doc_ref?.path || "";
+            return (refPath ? refPath.split("/").pop() : d.id) === userId;
+          });
+          const titles = new Map(workshops.map((w) => [w.id, w]));
+          const entries = await Promise.all(
+            mine.map(async (d) => {
+              const data = d.data() || {};
+              const workshopId = d.ref.parent.parent.id;
+              let info = titles.get(workshopId);
+              if (!info) {
+                const ws = await getDoc(doc(db, "workshopsmaster", workshopId)).catch(() => null);
+                const wd = ws?.exists() ? ws.data() : {};
+                info = { title: wd.workshop_title || "Workshop", date: wd.workshop_start_date || "" };
+              }
+              return {
+                id: workshopId,
+                title: info.title,
+                date: info.date,
+                overall: Number(data.overall_rating) || 0,
+                relevance: Number(data.topic_relevance) || 0,
+                clarity: Number(data.topic_clarity) || 0,
+                engagement: Number(data.session_engagement) || 0,
+                durationAppropriate: data.duration_appropriate,
+                comments: String(data.comments || "").trim(),
+                submittedAt: data.submitted_at || null,
+              };
+            })
+          );
+          setWorkshopFeedback(entries);
+        } catch (error) {
+          console.error("Error loading workshop feedback:", error);
+          setWorkshopFeedback([]);
+        }
         setAttendedExtras(
           [...attended].filter((id) => !appliedIds.has(id)).map((id) => ({
             id,
@@ -1162,6 +1202,37 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     ) : (
       <div style={{ display: "flex", flexDirection: "column", gap: "8px", padding: 0, borderBottom: "none" }}>{items.map(renderItem)}</div>
     );
+  const feedbackByWorkshop = new Map(workshopFeedback.map((f) => [f.id, f]));
+  const starsText = (n) => (n ? `★ ${n}` : "—");
+  const feedbackRow = (f) => (
+    <div key={f.id} style={{ ...journeyItemStyle, flexDirection: "column", alignItems: "stretch" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "8px", padding: 0, borderBottom: "none" }}>
+        <div style={{ padding: 0, borderBottom: "none" }}>
+          <div style={{ fontWeight: 600, color: "#1f2937" }}>{f.title}</div>
+          <div style={{ fontSize: "12.5px", color: "#6b7280" }}>
+            {formatDateText(f.date, "—")}{f.submittedAt ? ` · Submitted ${formatDateTimeDDMMMYYYY(f.submittedAt)}` : ""}
+          </div>
+        </div>
+        {statusPill(`Overall ${starsText(f.overall)}`, { backgroundColor: "#fef3c7", color: "#92400e", alignSelf: "flex-start" })}
+      </div>
+      <div style={{ display: "flex", gap: "14px", flexWrap: "wrap", fontSize: "12.5px", color: "#475569", padding: 0, borderBottom: "none" }}>
+        <span>Topic relevance: <b style={{ color: "#b45309" }}>{starsText(f.relevance)}</b></span>
+        <span>Topic clarity: <b style={{ color: "#b45309" }}>{starsText(f.clarity)}</b></span>
+        <span>Engagement: <b style={{ color: "#b45309" }}>{starsText(f.engagement)}</b></span>
+        {f.durationAppropriate !== undefined && f.durationAppropriate !== null && f.durationAppropriate !== "" && (
+          <span>
+            Length right:{" "}
+            <b style={{ color: "#334155" }}>
+              {typeof f.durationAppropriate === "boolean" ? (f.durationAppropriate ? "Yes" : "No") : String(f.durationAppropriate)}
+            </b>
+          </span>
+        )}
+      </div>
+      <div style={{ fontSize: "13px", color: f.comments ? "#1f2937" : "#94a3b8", whiteSpace: "pre-wrap", padding: 0, borderBottom: "none" }}>
+        {f.comments ? `“${f.comments}”` : "No comment"}
+      </div>
+    </div>
+  );
   const workshopRow = (w) => (
     <div key={w.id} style={journeyItemStyle}>
       <div style={{ padding: 0, borderBottom: "none" }}>
@@ -1169,6 +1240,7 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
         <div style={{ fontSize: "12.5px", color: "#166534" }}>{w.organizer} · {w.status}</div>
       </div>
       <div style={{ display: "flex", alignItems: "center", gap: "8px", padding: 0, borderBottom: "none" }}>
+        {feedbackByWorkshop.get(w.id) && statusPill(`${starsText(feedbackByWorkshop.get(w.id).overall)} feedback`, { backgroundColor: "#fef3c7", color: "#92400e" })}
         {attendedWorkshopIds.has(w.id)
           ? statusPill("Attended", { backgroundColor: "#d1fae5", color: "#065f46" })
           : statusPill("Not attended", { backgroundColor: "#f1f5f9", color: "#64748b" })}
@@ -1221,6 +1293,7 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     [
       { key: "workshops", label: "Workshops Applied", value: appliedWorkshops.length, color: "#166534", details: () => journeyList(appliedWorkshops, workshopRow) },
       { key: "attended", label: "Attended", value: attendedWorkshopList.length, color: "#166534", details: () => journeyList(attendedWorkshopList, workshopRow) },
+      { key: "wsfeedback", label: "Workshop Feedback", value: workshopFeedback.length, color: "#b45309", details: () => journeyList(workshopFeedback, feedbackRow) },
     ],
     [
       { key: "jobs", label: "Job Applications", value: appliedJobs.length, color: "#0c4a6e", details: () => journeyList(appliedJobs, (a) => applicationRow(a, "#0c4a6e")) },
