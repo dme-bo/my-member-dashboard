@@ -453,7 +453,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
           rank: doc.data().rank || "",
           level: doc.data().level || "",
           ...normalizeMemberRecord(doc.data()),
-        }));
+        })).filter((member) => member.hasDisplayName !== false); // same rule as App.jsx: no empty / "No Name" display_name
         setMembers(membersList);
         setFilteredMembers(membersList);
       } catch (err) {

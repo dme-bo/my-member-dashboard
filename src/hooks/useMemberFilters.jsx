@@ -156,6 +156,9 @@ export default function useMemberFilters(members) {
   const [availableProjects, setAvailableProjects] = useState([]);
   const [memberProjectsByPhone, setMemberProjectsByPhone] = useState({});
   const [ratedMemberIds, setRatedMemberIds] = useState(() => new Set());
+  // memberId -> average stars of their BO employee + referrer ratings (same as
+  // the member popup's header rating; work ratings don't count).
+  const [memberRatings, setMemberRatings] = useState(() => new Map());
   const [requirementData, setRequirementData] = useState(EMPTY_REQUIREMENT_DATA);
 
   const [sidebarFilters, setSidebarFilters] = useState(() => ({
@@ -278,6 +281,7 @@ export default function useMemberFilters(members) {
       try {
         if (ratedMembersCache && Date.now() - ratedMembersCache.timestamp < SUPPORTING_DATA_TTL_MS) {
           setRatedMemberIds(ratedMembersCache.ratedIds);
+          setMemberRatings(ratedMembersCache.ratings);
           return;
         }
 
@@ -288,6 +292,7 @@ export default function useMemberFilters(members) {
           )
         );
         const ratedIds = new Set();
+        const starTotals = new Map(); // memberId -> { sum, count }
 
         snapshot.docs.forEach((interactionDoc) => {
           const data = interactionDoc.data() || {};
@@ -298,11 +303,25 @@ export default function useMemberFilters(members) {
           if (!isRated) return;
 
           const userId = interactionDoc.ref.parent.parent?.id;
-          if (userId) ratedIds.add(userId);
+          if (!userId) return;
+          ratedIds.add(userId);
+
+          const stars =
+            data.ratingType === "bo_employee" ? Number(data.boRating)
+              : data.ratingType === "referrer" ? Number(data.referrerRating)
+              : 0;
+          if (stars > 0) {
+            const total = starTotals.get(userId) || { sum: 0, count: 0 };
+            total.sum += stars;
+            total.count += 1;
+            starTotals.set(userId, total);
+          }
         });
 
-        ratedMembersCache = { timestamp: Date.now(), ratedIds };
+        const ratings = new Map([...starTotals].map(([id, { sum, count }]) => [id, sum / count]));
+        ratedMembersCache = { timestamp: Date.now(), ratedIds, ratings };
         setRatedMemberIds(ratedIds);
+        setMemberRatings(ratings);
       } catch (error) {
         console.error("Error loading rated members:", error);
       }
@@ -382,10 +401,11 @@ export default function useMemberFilters(members) {
         __dataTagsLower: (Array.isArray(member.tags) ? member.tags : []).map((tag) => String(tag).toLowerCase()),
         __registrationDateMs: registrationDate ? registrationDate.getTime() : null,
         __isRated: ratedMemberIds.has(member.id),
+        __rating: memberRatings.get(member.id) || 0, // 0 = no BO/referrer rating
         __isTagged: skills.some((skill) => String(skill).trim()),
       };
     });
-  }, [members, memberProjectsByPhone, ratedMemberIds]);
+  }, [members, memberProjectsByPhone, ratedMemberIds, memberRatings]);
   // Dynamic filter options — single pass over memberIndex (was 12 passes before)
   const filterOptions = useMemo(() => {
     const genderSet = new Set();

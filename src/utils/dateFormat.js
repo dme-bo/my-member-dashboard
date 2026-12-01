@@ -24,6 +24,9 @@ export const toValidDate = (input) => {
     date = new Date(input.seconds * 1000 + Math.round((input.nanoseconds || 0) / 1e6));
   } else if (typeof input === "number") {
     date = new Date(input);
+  } else if (typeof input === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(input.trim())) {
+    // full ISO timestamp (e.g. "2026-11-30T09:32:09.463Z"): keep the time of day
+    date = new Date(input.trim());
   } else {
     date = parseMemberDate(input);
   }

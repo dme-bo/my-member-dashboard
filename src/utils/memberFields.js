@@ -581,6 +581,13 @@ export const normalizeMemberRecord = (raw = {}) => {
     ...sanitizeRawRecord(raw),
     full_name: fullName,
     display_name: pickMemberText(raw, ["display_name", "displayName"], fullName),
+    // display_name above falls back to other name fields; this records whether
+    // the member's own display_name is filled (the Member List hides those
+    // without, and those saved as the placeholder "No Name").
+    hasDisplayName: [raw.display_name, raw.displayName].some((value) => {
+      const text = toText(value);
+      return Boolean(text) && !/^no\s*name$/i.test(text);
+    }),
     name: pickMemberText(raw, ["name"], fullName),
     phone_number: phoneNumber,
     phone: pickMemberText(raw, ["phone"], phoneNumber),

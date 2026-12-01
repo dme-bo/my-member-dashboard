@@ -95,13 +95,17 @@ export default function WorkshopDetailModal({ session, completed, members, regis
   };
   const [feedbackSending, setFeedbackSending] = useState(false);
   const [feedbackResult, setFeedbackResult] = useState(null); // { type, text }
-  const [feedback, setFeedback] = useState({
+  const feedbackFromSession = () => ({
     rating: session.trainerFeedback?.rating || 0,
     summary: session.trainerFeedback?.summary || "",
     wentWell: session.trainerFeedback?.wentWell || "",
     improvements: session.trainerFeedback?.improvements || "",
     futureNotes: session.trainerFeedback?.futureNotes || "",
   });
+  const [feedback, setFeedback] = useState(feedbackFromSession);
+  // Saved feedback is shown read-only with an Edit button; the form is open
+  // only before the first save or while editing.
+  const [editingFeedback, setEditingFeedback] = useState(() => !session.trainerFeedback?.savedAt);
 
   const trainees = useMemo(() => {
     const saved = (session.attendees || []).map((t) => (typeof t === "string" ? { id: t, name: t } : t));
@@ -166,7 +170,7 @@ export default function WorkshopDetailModal({ session, completed, members, regis
   const patch = async (fields) => {
     setBusy(true);
     try {
-      await onPatch(session.id, fields);
+      return await onPatch(session.id, fields);
     } finally {
       setBusy(false);
     }
@@ -300,8 +304,50 @@ export default function WorkshopDetailModal({ session, completed, members, regis
     }
   };
 
-  const saveFeedback = () =>
-    patch({ trainerFeedback: { ...feedback, summary: feedback.summary.trim(), wentWell: feedback.wentWell.trim(), improvements: feedback.improvements.trim(), futureNotes: feedback.futureNotes.trim(), savedAt: new Date().toISOString() } });
+  // Workshop summary to the team (attendance, trainee + trainer feedback, links).
+  const [summarySending, setSummarySending] = useState(false);
+  const [summaryResult, setSummaryResult] = useState(null); // { type, text }
+  const summarySentAt = emailLog.teamSummary?.sentAt;
+  const sendSummary = async () => {
+    const ok = await confirm({
+      title: summarySentAt ? "Send the workshop summary again?" : "Send the workshop summary?",
+      message: "The summary (attendance, trainee feedback, trainer feedback and links) will be emailed to the team now. Save the trainer feedback first if you want it included.",
+      confirmLabel: "Send",
+    });
+    if (!ok) return;
+    setSummarySending(true);
+    setSummaryResult(null);
+    try {
+      const response = await fetch("/api/send-workshop-summary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: session.id }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "Failed to send the workshop summary.");
+      setSummaryResult({
+        type: "success",
+        text: `Sent to ${(data.to || []).join(", ")}${data.cc?.length ? ` · CC ${data.cc.join(", ")}` : ""}`,
+      });
+    } catch (error) {
+      setSummaryResult({ type: "error", text: error.message });
+    } finally {
+      setSummarySending(false);
+    }
+  };
+
+  const saveFeedback = async () => {
+    try {
+      const saved = await patch({ trainerFeedback: { ...feedback, summary: feedback.summary.trim(), wentWell: feedback.wentWell.trim(), improvements: feedback.improvements.trim(), futureNotes: feedback.futureNotes.trim(), savedAt: new Date().toISOString() } });
+      if (saved !== false) setEditingFeedback(false); // stay in the form if the save failed
+    } catch (error) {
+      console.error("Saving trainer feedback failed:", error);
+    }
+  };
+  const cancelFeedbackEdit = () => {
+    setFeedback(feedbackFromSession());
+    setEditingFeedback(false);
+  };
 
   const time = cleanTime(session.time);
 
@@ -605,6 +651,33 @@ export default function WorkshopDetailModal({ session, completed, members, regis
                   <div className={`wsd-result ${feedbackResult.type}`} role="status">{feedbackResult.text}</div>
                 )}
               </div>
+
+              <div className="wsd-card" style={{ opacity: completed ? 1 : 0.6 }}>
+                <h4>Workshop summary to team</h4>
+                <p>
+                  Emailed automatically to the team the morning after the workshop (10 AM), once it is marked completed: total attendance,
+                  trainee feedback, trainer feedback, the workshop document and the workshop video link. Send it by hand any time to include later feedback.
+                </p>
+                <label className="wsd-toggle" style={{ marginBottom: 12 }}>
+                  <input type="checkbox" checked={reminderOn("teamSummary")} onChange={() => toggleReminder("teamSummary")} disabled={busy} />
+                  <span>
+                    Send automatically after completion
+                    <span className="wsd-subject">Members Workshop Update – {session.topic}</span>
+                  </span>
+                  <span className="when">
+                    {summarySentAt
+                      ? <span className="wsd-sent">Sent · {formatDateTimeDDMMMYYYY(summarySentAt)}</span>
+                      : completed ? "Not sent yet" : "Waiting for the workshop to be marked completed"}
+                  </span>
+                </label>
+                <div className="wsd-actions" style={{ marginTop: 0, alignItems: "center" }}>
+                  <button type="button" className="wsd-btn primary" onClick={sendSummary} disabled={!completed || summarySending}>
+                    {summarySending ? "Sending…" : summarySentAt ? "Send summary again" : "Send summary now"}
+                  </button>
+                  {!completed && <span style={{ fontSize: 12, color: "#64748b" }}>Available after the workshop is marked completed.</span>}
+                </div>
+                {summaryResult && <div className={`wsd-result ${summaryResult.type}`} role="status">{summaryResult.text}</div>}
+              </div>
             </>
           )}
 
@@ -621,6 +694,38 @@ export default function WorkshopDetailModal({ session, completed, members, regis
                   Trainer feedback is filled in after the workshop. Mark the workshop as completed (Overview tab) to enable it.
                 </div>
               )}
+              {!editingFeedback && session.trainerFeedback?.savedAt ? (
+                <div className="wsd-card">
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 12, marginBottom: 10 }}>
+                    <div style={{ flex: 1 }}>
+                      <h4>Trainer feedback{session.trainer && session.trainer !== "-" ? ` — ${session.trainer}` : ""}</h4>
+                      <p style={{ margin: 0 }}>
+                        <span style={{ color: "#15803d", fontWeight: 700 }}>✓ Saved</span> on {formatDateTimeDDMMMYYYY(session.trainerFeedback.savedAt)}
+                      </p>
+                    </div>
+                    <button type="button" className="wsd-btn" onClick={() => setEditingFeedback(true)} disabled={busy}>Edit</button>
+                  </div>
+                  <div style={{ fontSize: 20, letterSpacing: 2, marginBottom: 12 }} aria-label={`${session.trainerFeedback.rating || 0} out of 5 stars`}>
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <span key={n} style={{ color: (session.trainerFeedback.rating || 0) >= n ? "#f59e0b" : "#d1d5db" }}>★</span>
+                    ))}
+                    {!session.trainerFeedback.rating && <span style={{ fontSize: 13, color: "#94a3b8", marginLeft: 8, letterSpacing: 0 }}>No rating given</span>}
+                  </div>
+                  {[
+                    ["summary", "Session summary"],
+                    ["wentWell", "What went well"],
+                    ["improvements", "What to improve"],
+                    ["futureNotes", "Future notes"],
+                  ].map(([field, label]) => (
+                    <div className="wsd-field" key={field} style={{ marginBottom: 12 }}>
+                      <label>{label}</label>
+                      <div style={{ whiteSpace: "pre-wrap", color: session.trainerFeedback[field] ? "#0f172a" : "#94a3b8" }}>
+                        {session.trainerFeedback[field] || "—"}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
               <div className="wsd-card" style={{ opacity: completed ? 1 : 0.55 }}>
                 <h4>Trainer feedback{session.trainer && session.trainer !== "-" ? ` — ${session.trainer}` : ""}</h4>
                 <p>How the session went, from the trainer.</p>
@@ -647,9 +752,15 @@ export default function WorkshopDetailModal({ session, completed, members, regis
                   </div>
                 ))}
                 <div className="wsd-actions" style={{ marginTop: 6 }}>
-                  <button type="button" className="wsd-btn primary" onClick={saveFeedback} disabled={!completed || busy}>Save feedback</button>
+                  <button type="button" className="wsd-btn primary" onClick={saveFeedback} disabled={!completed || busy}>
+                    {busy ? "Saving…" : session.trainerFeedback?.savedAt ? "Save changes" : "Save feedback"}
+                  </button>
+                  {session.trainerFeedback?.savedAt && (
+                    <button type="button" className="wsd-btn" onClick={cancelFeedbackEdit} disabled={busy}>Cancel</button>
+                  )}
                 </div>
               </div>
+              )}
             </>
           )}
         </div>

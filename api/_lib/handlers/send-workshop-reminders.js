@@ -10,6 +10,7 @@ import {
   sendToTrainees,
   shiftDateKey,
 } from "../workshopEmails.js";
+import { sendTeamSummary } from "../workshopSummary.js";
 
 // Sends the automatic workshop emails for scheduled workshops (`trainingsessions`).
 //
@@ -25,6 +26,10 @@ import {
 //   feedback      that), to trainees marked Present only. Anyone marked present
 //                 later in that window gets them on a later run. The feedback
 //                 email uses the session's feedback link (see feedbackLinkFor).
+//   teamSummary — once, to the team (WORKSHOP_SUMMARY_TO, default dme@briskolive.com):
+//                 attendance, trainee + trainer feedback and links. Due from the
+//                 day after the workshop date (so feedback has come in), within 7
+//                 days of completion. See workshopSummary.js.
 //
 // POST { sessionId } checks just that one workshop. The dashboard calls this the
 // moment a workshop is marked completed, so the thank-you and feedback emails go
@@ -65,6 +70,7 @@ export function dueKinds(session, now = Date.now()) {
     if (Number.isFinite(completedAt) && now - completedAt <= AFTER_COMPLETION_WINDOW) {
       if (enabled(session, "thankYou")) due.push("thankYou");
       if (enabled(session, "feedback") && feedbackLinkFor(session)) due.push("feedback");
+      if (enabled(session, "teamSummary") && !session.emailLog?.teamSummary?.sentAt && istDateKey(now) > date) due.push("teamSummary");
     }
   }
   return due;
@@ -114,6 +120,15 @@ export default async function handler(req, res) {
 
       const trainees = await loadTrainees(db, session);
       for (const kind of kinds) {
+        if (kind === "teamSummary") {
+          try {
+            results.push({ ...(await sendTeamSummary(db, session, { dryRun, now })), topic: session.topic });
+          } catch (error) {
+            console.error(`team summary failed for session ${session.id}:`, error);
+            results.push({ kind, sessionId: session.id, topic: session.topic, sent: 0, failed: 1 });
+          }
+          continue;
+        }
         const already = new Set(session.emailLog?.[kind]?.sentIds || []);
         const recipients = trainees.filter((t) => !already.has(t.id) && (!PRESENT_ONLY.has(kind) || t.present));
         if (!recipients.length) continue;

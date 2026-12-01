@@ -40,12 +40,12 @@ import useCollapsedGroups from '../hooks/useCollapsedGroups';
 let tagsCache = null; // { timestamp, tags }
 
 // ─── Virtual list constants ───────────────────────────────────────────────────
-// checkbox | Name | Mobile | Category | Service | Rank | State | City
+// checkbox | Name | Rating | Mobile | Category | Service | Rank | State | City
 // Tags / Regional Partner actions live in the member detail modal.
-const GRID_TEMPLATE = "36px minmax(130px, 1.6fr) minmax(124px, 1fr) minmax(88px, 1fr) minmax(70px, 0.8fr) minmax(62px, 0.7fr) minmax(120px, 1.2fr) minmax(100px, 1.2fr)";
+const GRID_TEMPLATE = "36px minmax(130px, 1.6fr) minmax(92px, 0.8fr) minmax(124px, 1fr) minmax(88px, 1fr) minmax(70px, 0.8fr) minmax(62px, 0.7fr) minmax(120px, 1.2fr) minmax(100px, 1.2fr)";
 // Sum of the fixed columns + Name's minimum; below this the table scrolls
 // horizontally instead of clipping the Tags / Regional Partner columns.
-const LIST_MIN_WIDTH = 730;
+const LIST_MIN_WIDTH = 822;
 const ROW_HEIGHT = 49;
 
 // The rows scroll vertically and their scrollbar takes space from the row grid, while
@@ -62,7 +62,7 @@ const measureScrollbarWidth = () => {
   return width;
 };
 const SCROLLBAR_WIDTH = measureScrollbarWidth();
-const COL_HEADERS = ["Name", "Mobile", "Category", "Service", "Rank", "State", "City"];
+const COL_HEADERS = ["Name", "Rating", "Mobile", "Category", "Service", "Rank", "State", "City"];
 
 // Sort key + value accessor per column heading. Default order (from
 // useMemberFilters) is name ascending, so "name"/"asc" is the initial sort.
@@ -74,6 +74,7 @@ const COL_SORT_KEYS = {
   Rank: "rank",
   State: "state",
   City: "city",
+  Rating: "rating",
   Tags: "tags",
   "Regional Partner": "partner",
 };
@@ -86,6 +87,7 @@ const MEMBER_SORT_ACCESSORS = {
   rank: (m) => m.rank,
   state: (m) => m.state,
   city: (m) => m.city,
+  rating: (m) => m.__rating || 0,
   tags: (m) => (m.__skills || []).length,
   // Ascending: active partners, then inactive partners, then non-partners.
   partner: (m) => (m.is_regional_partner ? (m.regional_partner_status === "Inactive" ? 1 : 0) : 2),
@@ -120,6 +122,19 @@ const cellStyle = {
   display: "flex",
   alignItems: "center",
 };
+
+// Average BO employee / referrer stars, e.g. ★ 4.5; a dash when not rated.
+const formatRating = (rating) => (rating ? (Number.isInteger(rating) ? String(rating) : rating.toFixed(1)) : "");
+const RatingCell = ({ rating }) => (
+  <div style={cellStyle} title={rating ? `${formatRating(rating)} out of 5` : "Not rated yet"}>
+    {rating ? (
+      <span style={{ display: "inline-flex", alignItems: "center", gap: "4px", color: "#334155", fontWeight: 600 }}>
+        <span aria-hidden="true" style={{ color: "#f59e0b" }}>★</span>
+        {formatRating(rating)}
+      </span>
+    ) : "—"}
+  </div>
+);
 
 const GroupHeaderRow = React.memo(({ style, group, collapsed, onToggle }) => (
   <div
@@ -187,6 +202,7 @@ const VirtualRow = React.memo(({ index, style, data }) => {
       <div style={{ ...cellStyle, fontWeight: 500, color: "#111827" }}>
         {member.__name || "—"}
       </div>
+      <RatingCell rating={member.__rating} />
       <div style={cellStyle}>{member.phone_number || "—"}</div>
       <div style={cellStyle}>{member.category || "—"}</div>
       <div style={cellStyle}>{member.service || "—"}</div>
@@ -366,6 +382,9 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   const [partnerStatusChoice, setPartnerStatusChoice] = useState("Active");
   const [partnerModalSaving, setPartnerModalSaving] = useState(false);
 
+  // Members with an empty display_name are not shown in the list.
+  const listedMembers = useMemo(() => members.filter((member) => member.hasDisplayName !== false), [members]);
+
   const {
     searchTerm,
     setSearchTerm,
@@ -381,7 +400,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     deleteFavorite,
     saveCurrentAsFavorite,
     clearFilters,
-  } = useMemberFilters(members);
+  } = useMemberFilters(listedMembers);
 
 
   // The virtual list needs a pixel height: track the box it sits in, which
@@ -785,6 +804,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     const exportMembers = selectedForExport.length ? selectedForExport : filteredMembers;
     const dataToExport = exportMembers.map((member) => ({
       Name: getMemberName(member),
+      Rating: member.__rating ? formatRating(member.__rating) : "",
       Mobile: getMemberPhone(member) || "",
       Email: getMemberEmail(member) || "",
       Category: getMemberCategory(member) || "",

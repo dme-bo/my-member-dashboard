@@ -1,5 +1,5 @@
 // src/App.jsx
-import React, { Suspense, lazy, useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
 import {
   collection,
@@ -119,6 +119,12 @@ function Layout() {
   const [expandedMenu,   setExpandedMenu]     = useState(null);
   const [memberRecords,  setMemberRecords]    = useState([]);
   const [membersLoading, setMembersLoading]   = useState(true);
+  // Members whose display_name is empty or "No Name" are left out of every
+  // page: their data is not shown and they are not counted anywhere.
+  const visibleMemberRecords = useMemo(
+    () => memberRecords.filter((record) => record.hasDisplayName !== false),
+    [memberRecords]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -215,7 +221,7 @@ function Layout() {
                 <ErrorBoundary>
                   <DashboardPage
                     onMemberClick={setSelectedMember}
-                    memberRecords={memberRecords}
+                    memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                     filterData={memberFilterData}
                     filterKeys={memberFilterKeys}
@@ -232,7 +238,7 @@ function Layout() {
                       setSelectedMember(member);
                       setMemberActions(actions || null);
                     }}
-                    memberRecords={memberRecords}
+                    memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                     filterData={memberFilterData}
                     filterKeys={memberFilterKeys}
@@ -245,7 +251,7 @@ function Layout() {
               element={
                 <ErrorBoundary>
                   <MemberLocationPage
-                    memberRecords={memberRecords}
+                    memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                   />
                 </ErrorBoundary>
@@ -290,7 +296,7 @@ function Layout() {
               element={
                 <ErrorBoundary>
                   <RequirementsPage
-                    memberRecords={memberRecords}
+                    memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                   />
                 </ErrorBoundary>
@@ -309,7 +315,7 @@ function Layout() {
               element={
                 <ErrorBoundary>
                   <InteractionPage
-                    memberRecords={memberRecords}
+                    memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                   />
                 </ErrorBoundary>
@@ -319,7 +325,7 @@ function Layout() {
               path="/regimental-centers"
               element={
                 <ErrorBoundary>
-                  <RegimentalCenterPage memberRecords={memberRecords} membersLoading={membersLoading} />
+                  <RegimentalCenterPage memberRecords={visibleMemberRecords} membersLoading={membersLoading} />
                 </ErrorBoundary>
               }
             />
@@ -335,7 +341,7 @@ function Layout() {
               path="/training"
               element={
                 <ErrorBoundary>
-                  <TrainingPage memberRecords={memberRecords} membersLoading={membersLoading} />
+                  <TrainingPage memberRecords={visibleMemberRecords} membersLoading={membersLoading} />
                 </ErrorBoundary>
               }
             />
@@ -348,7 +354,7 @@ function Layout() {
               element={
                 <ErrorBoundary>
                   <ScoringPage
-                    memberRecords={memberRecords}
+                    memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                   />
                 </ErrorBoundary>
@@ -359,7 +365,7 @@ function Layout() {
               element={
                 <ErrorBoundary>
                   <TagUploadPage
-                    memberRecords={memberRecords}
+                    memberRecords={visibleMemberRecords}
                     membersLoading={membersLoading}
                   />
                 </ErrorBoundary>
@@ -375,6 +381,7 @@ function Layout() {
           <Suspense fallback={null}>
           <MemberDetailModal
             member={selectedMember}
+            memberRecords={visibleMemberRecords}
             onClose={() => { setSelectedMember(null); setMemberActions(null); }}
             onOpenTag={memberActions ? () => memberActions.openTagModal(selectedMember) : undefined}
             onOpenPartner={memberActions ? () => memberActions.openPartnerModal(selectedMember) : undefined}

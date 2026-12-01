@@ -1,7 +1,7 @@
 {
   "rewrites": [
     {
-      "source": "/api/:action(send-workshop-reminders|send-workshop-feedback|send-workshop-message|drive-upload)",
+      "source": "/api/:action(send-workshop-reminders|send-workshop-feedback|send-workshop-message|send-workshop-summary|drive-upload)",
       "destination": "/api/workshop?action=:action"
     },
     {

@@ -468,9 +468,11 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
     try {
       await updateDoc(doc(db, COLLECTION_NAME, sessionId), fields);
       setSessions((prev) => prev.map((item) => (item.id === sessionId ? { ...item, ...fields } : item)));
+      return true;
     } catch (error) {
       console.error("Error saving workshop changes:", error);
       showToast("Failed to save. Please try again.", "error");
+      return false;
     }
   };
 

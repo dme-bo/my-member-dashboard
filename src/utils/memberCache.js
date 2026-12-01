@@ -16,7 +16,7 @@
 const DB_NAME = "members-dashboard-cache";
 const DB_VERSION = 1;
 const STORE_NAME = "snapshots";
-const CACHE_KEY = "users-collection";
+const CACHE_KEY = "users-collection-v3"; // v3: records carry hasDisplayName (empty or "No Name" = false)
 
 function openDb() {
   return new Promise((resolve, reject) => {

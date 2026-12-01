@@ -1,5 +1,5 @@
 ﻿// src/components/MemberDetailModal.jsx
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import {
   collection,
   collectionGroup,
@@ -36,6 +36,30 @@ const getFinalStatusColors = (status) => {
   return { backgroundColor: "#e6eeb0", color: "#4a5a12" };
 };
 
+// Recruitment tracker final statuses that count as shortlisted (or further
+// along) and as placed/joined, for the BO Journey summary.
+const SHORTLISTED_OR_LATER = new Set(["shortlisted", "selected", "ol received", "ol accepted", "ol not received", "joined", "not joined", "left"]);
+const JOINED_STATUSES = new Set(["joined", "left"]); // "Left" = had joined, then left
+
+// The external recruitment tracker feed takes ~40s to download, so it is
+// fetched once and reused for 5 minutes across every member opened.
+const CANDIDATE_STATUS_TTL_MS = 5 * 60 * 1000;
+let candidateStatusCache = null; // { at, promise }
+const loadCandidateStatus = () => {
+  if (candidateStatusCache && Date.now() - candidateStatusCache.at < CANDIDATE_STATUS_TTL_MS) return candidateStatusCache.promise;
+  const promise = fetch("/api/candidate-status")
+    .then((response) => {
+      if (!response.ok) throw new Error(`candidate-status ${response.status}`);
+      return response.json();
+    })
+    .then((body) => body?.candidates || []);
+  candidateStatusCache = { at: Date.now(), promise };
+  promise.catch(() => { candidateStatusCache = null; }); // retry next time after a failure
+  return promise;
+};
+
+const REFERRER_TYPES = { member: "bo_member", employee: "bo_employee" };
+
 const RATING_TYPES = {
   workRelated: "work_related",
   boEmployee: "bo_employee",
@@ -70,7 +94,7 @@ const getRatingTypeLabel = (ratingType) => {
   }
 };
 
-export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPartner }) {
+export default function MemberDetailModal({ member, memberRecords = [], onClose, onOpenTag, onOpenPartner }) {
   const [activeTab, setActiveTab] = useState("personal");
   const [newNotesList, setNewNotesList] = useState([]);
   const [ratingDraft, setRatingDraft] = useState(null);
@@ -79,8 +103,6 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
   const [toast, setToast] = useState({ show: false, message: "", type: "success" });
 
   // State for BO Journey employment status
-  const [currentEmployment, setCurrentEmployment] = useState(null); // null | "TCS" | { name: string }
-  const [employmentLoading, setEmploymentLoading] = useState(false);
 
   // BO Journey — applications to jobs/projects/workshops (TCS-run projects are
   // split out of appliedProjects and shown as their own "TCS Application" list)
@@ -88,6 +110,11 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
   const [appliedProjects, setAppliedProjects] = useState([]);
   const [appliedTcs, setAppliedTcs] = useState([]);
   const [appliedWorkshops, setAppliedWorkshops] = useState([]);
+  const [attendedWorkshopIds, setAttendedWorkshopIds] = useState(() => new Set());
+  // workshops marked present that the member did not register for (added by hand)
+  const [attendedExtras, setAttendedExtras] = useState([]);
+  // which Journey Summary items are expanded to show their details
+  const [openJourneyItems, setOpenJourneyItems] = useState(() => new Set());
   const [applicationsLoading, setApplicationsLoading] = useState(false);
 
   // BO Journey — allocations from the "allocations" collection (jobId there
@@ -95,7 +122,8 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
   // application stage/status per job, matched via /api/candidate-status.
   const [memberAllocations, setMemberAllocations] = useState([]);
   const [allocationsLoading, setAllocationsLoading] = useState(false);
-  const [jobApplicationStatus, setJobApplicationStatus] = useState({ byJobId: new Map(), fallback: null });
+  const [trackerLoading, setTrackerLoading] = useState(false);
+  const [jobApplicationStatus, setJobApplicationStatus] = useState({ byJobId: new Map(), fallback: null, records: [] });
 
   // BO employees — used to populate the "Logged By" / "Rated By" dropdowns
   const [boEmployees, setBoEmployees] = useState([]);
@@ -129,15 +157,19 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
     { id: "rating", label: "Rating" },
   ];
 
-  // Base rating starts at 3 stars for every member. A BO employee rating adds
-  // +1, a referrer rating adds +1 (work-related ratings don't affect this score).
-  const hasBoRating = savedNotes.some(
-    (note) => note.ratingType === RATING_TYPES.boEmployee && Number(note.boRating) > 0
-  );
-  const hasReferrerRating = savedNotes.some(
-    (note) => note.ratingType === RATING_TYPES.referrer && Number(note.referrerRating) > 0
-  );
-  const rating = 3 + (hasBoRating ? 1 : 0) + (hasReferrerRating ? 1 : 0);
+  // No default: a member has no rating until a BO employee or referrer rates
+  // them. The score is the average of the stars given in those ratings
+  // (work-related ratings don't affect it).
+  const givenStars = savedNotes
+    .map((note) =>
+      note.ratingType === RATING_TYPES.boEmployee ? Number(note.boRating)
+        : note.ratingType === RATING_TYPES.referrer ? Number(note.referrerRating)
+        : 0
+    )
+    .filter((stars) => stars > 0);
+  const averageRating = givenStars.length ? givenStars.reduce((sum, stars) => sum + stars, 0) / givenStars.length : 0;
+  const rating = Math.round(averageRating); // whole stars to light up
+  const ratingLabel = averageRating ? `${Number.isInteger(averageRating) ? averageRating : averageRating.toFixed(1)}/5` : "No rating yet";
 
   const noteEntries = savedNotes.filter((note) => note.entryType !== "rating");
   const ratingEntries = savedNotes.filter((note) => note.entryType === "rating");
@@ -175,7 +207,7 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
           </span>
         ))}
         <span style={{ fontSize: "12px", fontWeight: "600", opacity: 0.95, color: "rgba(255,255,255,0.95)" }}>
-          {rating ? `${rating}/5` : "No rating yet"}
+          {ratingLabel}
         </span>
       </div>
     );
@@ -239,7 +271,10 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
     boRemarks: "",
     referrerRating: 0,
     referrerRemarks: "",
+    referrerType: "",
     referrerName: "",
+    referrerMemberId: "",
+    referrerSearch: "",
   });
 
 
@@ -268,95 +303,6 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
     }
 
     return value ? String(value) : "-";
-  };
-
-  const normalizeJourneyPhone = (value) => {
-    const digits = String(value || "").replace(/\D/g, "");
-    if (!digits) return "";
-    return digits.startsWith("91") && digits.length > 10 ? digits.slice(2) : digits;
-  };
-
-  const splitProjects = (value) =>
-    String(value || "")
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
-
-  const uniquePhoneCandidates = (value) => {
-    const normalized = normalizeJourneyPhone(value);
-    if (!normalized) return [];
-
-    const candidates = new Set();
-    candidates.add(normalized);
-    candidates.add(`+91${normalized}`);
-    candidates.add(`91${normalized}`);
-    candidates.add(`0${normalized}`);
-
-    const rawDigits = String(value || "").replace(/\D/g, "");
-    if (rawDigits) {
-      candidates.add(rawDigits);
-      if (rawDigits.startsWith("91") && rawDigits.length > 10) {
-        candidates.add(rawDigits.slice(2));
-      }
-    }
-
-    return Array.from(candidates).filter(Boolean);
-  };
-
-  const matchesJourneyPhone = (recordValue, targetDigits) =>
-    normalizeJourneyPhone(recordValue) === targetDigits;
-
-  const findMatchingDocByPhone = async (collectionNames, fieldNames) => {
-    const targetDigits = normalizeJourneyPhone(phoneNumber);
-    if (!targetDigits) return null;
-
-    const names = Array.isArray(collectionNames) ? collectionNames : [collectionNames];
-    const fields = Array.isArray(fieldNames) ? fieldNames : [fieldNames];
-    const phoneCandidates = uniquePhoneCandidates(phoneNumber);
-
-    // Every (collection x field x phone-candidate) combination used to be queried
-    // one at a time with `await` in a loop — up to ~70 sequential round trips to
-    // /api/firestore before even reaching the fallback scans below, which is why
-    // opening "BO Journey" could hang for many seconds. Firing them together and
-    // taking the first hit turns that into one parallel batch.
-    const exactMatches = await Promise.all(
-      names.flatMap((collectionName) =>
-        fields.flatMap((fieldName) =>
-          phoneCandidates.map((candidate) =>
-            getDocs(query(collection(db, collectionName), where(fieldName, "==", candidate)))
-          )
-        )
-      )
-    );
-    for (const snapshot of exactMatches) {
-      if (!snapshot.empty) return snapshot.docs[0].data();
-    }
-
-    const fallbackSnapshots = await Promise.all(
-      names.map((collectionName) => getDocs(collection(db, collectionName)))
-    );
-    for (const fallbackSnapshot of fallbackSnapshots) {
-      const matchedDoc = fallbackSnapshot.docs.find((snapDoc) => {
-        const data = snapDoc.data() || {};
-        return fields.some((fieldName) => {
-          const fieldVariants = [
-            fieldName,
-            fieldName.toLowerCase(),
-            fieldName.toUpperCase(),
-            fieldName.replace(/_/g, ""),
-          ];
-
-          return fieldVariants.some((fieldKey) => {
-            const recordValue = data[fieldKey];
-            return recordValue !== undefined && matchesJourneyPhone(recordValue, targetDigits);
-          });
-        });
-      });
-
-      if (matchedDoc) return matchedDoc.data();
-    }
-
-    return null;
   };
 
   // Toast function
@@ -407,6 +353,8 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
             referrerRating: Number(data.referrerRating) || 0,
             referrerRemarks: data.referrerRemarks || "-",
             referrerName: data.referrerName || "-",
+            referrerType: data.referrerType || "",
+            referrerMemberId: data.referrerMemberId || "",
           };
         });
 
@@ -422,70 +370,6 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
     fetchSavedNotes();
   }, [userId, fullName]);
 
-  // Check employment status when BO Journey tab is active
-  useEffect(() => {
-    if (activeTab !== "bojourney" || !phoneNumber) {
-      setCurrentEmployment(null);
-      return;
-    }
-
-    const checkEmploymentStatus = async () => {
-      setEmploymentLoading(true);
-      try {
-        const tcsData = await findMatchingDocByPhone("tcsusersmaster", [
-          "contact_number",
-          "phone_number",
-          "phone",
-          "mobile",
-          "mobile_number",
-        ]);
-        if (tcsData) {
-          setCurrentEmployment("TCS");
-          return;
-        }
-
-        const projectData = await findMatchingDocByPhone(
-          ["projectusersmaster", "projectsusersmaster"],
-          [
-            "phone_number",
-            "phone",
-            "mobile",
-            "contact_number",
-            "mobile_number",
-            "Phone Number",
-            "Mobile Number",
-          ]
-        );
-        if (projectData) {
-          const docData = projectData;
-          const projectNames = splitProjects(
-            docData.projects ||
-              docData.Projects ||
-              docData.project ||
-              docData.Project ||
-              docData.current_project ||
-              docData.Current_Project ||
-              docData.currentProject ||
-              docData.CurrentProject
-          );
-          setCurrentEmployment({
-            name: projectNames[0] || "Unknown Project",
-            projects: projectNames,
-          });
-        } else {
-          setCurrentEmployment(null);
-        }
-      } catch (error) {
-        console.error("Error checking employment status:", error);
-        showToast("Failed to check current placement.", "error");
-        setCurrentEmployment(null);
-      } finally {
-        setEmploymentLoading(false);
-      }
-    };
-
-    checkEmploymentStatus();
-  }, [activeTab, phoneNumber]);
 
   // BO Journey — applications submitted to jobsmaster/projectsmaster/workshopsmaster.
   // Projects run by TCS (project_company === TCS_COMPANY_NAME) are pulled out of
@@ -557,10 +441,54 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
           })
         );
 
+        // Attended = marked Present in the Workshop window, or in the app's
+        // attendance list and not overridden to Absent there (same rule as
+        // the Trainees tab).
+        const attended = new Set();
+        const sessionInfo = new Map(); // workshop/session id -> { title, date, organizer }
+        try {
+          const appliedWorkshopIds = [...new Set(myWorkshopDocs.map((d) => d.ref.parent?.parent?.id).filter(Boolean))];
+          const [sessionsSnap, ...attendanceSnaps] = await Promise.all([
+            getDocs(collection(db, "trainingsessions")),
+            ...appliedWorkshopIds.map((workshopId) => getDocs(collection(db, "workshopsmaster", workshopId, "attendance"))),
+          ]);
+          const inAttendanceList = new Set();
+          attendanceSnaps.forEach((snap, index) => {
+            const isMe = snap.docs.some((d) => {
+              const data = d.data() || {};
+              return (data.user_id || data.uid || data.userId || d.id) === userId;
+            });
+            if (isMe) inAttendanceList.add(appliedWorkshopIds[index]);
+          });
+          const handMarked = new Map(); // workshop/session id -> "present" | "absent"
+          sessionsSnap.docs.forEach((sessionDoc) => {
+            const session = sessionDoc.data() || {};
+            const status = session.attendance?.[userId]?.status;
+            const key = session.workshopId || sessionDoc.id;
+            sessionInfo.set(key, { title: session.topic || "Workshop", date: session.date || "", organizer: session.trainer || "" });
+            if (status) handMarked.set(key, status);
+          });
+          inAttendanceList.forEach((id) => { if (handMarked.get(id) !== "absent") attended.add(id); });
+          handMarked.forEach((status, id) => { if (status === "present") attended.add(id); });
+        } catch (error) {
+          console.error("Error loading workshop attendance:", error);
+        }
+
         setAppliedJobs(jobs);
         setAppliedProjects(resolvedProjects.filter((p) => !p.isTcs));
         setAppliedTcs(resolvedProjects.filter((p) => p.isTcs));
         setAppliedWorkshops(workshops);
+        setAttendedWorkshopIds(attended);
+        const appliedIds = new Set(workshops.map((w) => w.id));
+        setAttendedExtras(
+          [...attended].filter((id) => !appliedIds.has(id)).map((id) => ({
+            id,
+            title: sessionInfo.get(id)?.title || "Workshop",
+            organizer: sessionInfo.get(id)?.organizer || "—",
+            date: sessionInfo.get(id)?.date || "",
+            status: "Added by hand",
+          }))
+        );
       } catch (error) {
         console.error("Error loading BO journey applications:", error);
       } finally {
@@ -580,14 +508,13 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
 
     const loadAllocationsAndStatus = async () => {
       setAllocationsLoading(true);
+      setTrackerLoading(true);
+      const trackerPromise = loadCandidateStatus().catch((error) => {
+        console.error("Error fetching external candidate status:", error);
+        return null;
+      });
       try {
-        const [allocationsSnap, statusResponse] = await Promise.all([
-          getDocs(query(collection(db, "allocations"), where("userId", "==", userId))),
-          fetch("/api/candidate-status").catch((error) => {
-            console.error("Error fetching external candidate status:", error);
-            return null;
-          }),
-        ]);
+        const allocationsSnap = await getDocs(query(collection(db, "allocations"), where("userId", "==", userId)));
 
         const allocations = await Promise.all(
           allocationsSnap.docs.map(async (allocDoc) => {
@@ -624,23 +551,53 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
           })
         );
         setMemberAllocations(allocations);
-
-        const byJobId = new Map();
-        let fallback = null;
-        if (statusResponse?.ok) {
-          const body = await statusResponse.json();
-          (body?.candidates || [])
-            .filter((record) => record?.userId === userId)
-            .forEach((record) => {
-              if (record.jobId) byJobId.set(record.jobId, record);
-              else fallback = fallback || record;
-            });
-        }
-        setJobApplicationStatus({ byJobId, fallback });
       } catch (error) {
-        console.error("Error loading BO journey allocations/status:", error);
+        console.error("Error loading BO journey allocations:", error);
       } finally {
         setAllocationsLoading(false);
+      }
+
+      try {
+        const candidates = await trackerPromise;
+        const byJobId = new Map();
+        let fallback = null;
+        let records = [];
+        if (candidates) {
+          records = candidates.filter((record) => record?.userId === userId);
+          records.forEach((record) => {
+            if (record.jobId) byJobId.set(record.jobId, record);
+            else fallback = fallback || record;
+          });
+        }
+        // Name each tracker record's requirement (job or project) for the details lists.
+        const requirementInfo = new Map();
+        await Promise.all(
+          [...new Set(records.map((record) => record.jobId).filter(Boolean))].map((reqId) =>
+            (async () => {
+              const [jobSnap, projectSnap] = await Promise.all([
+                getDoc(doc(db, "jobsmaster", reqId)),
+                getDoc(doc(db, "projectsmaster", reqId)),
+              ]);
+              if (jobSnap.exists()) {
+                const d = jobSnap.data();
+                requirementInfo.set(reqId, { title: d.job_title, company: d.job_company, type: "Job" });
+              } else if (projectSnap.exists()) {
+                const d = projectSnap.data();
+                requirementInfo.set(reqId, {
+                  title: d.project_title,
+                  company: d.project_company,
+                  type: String(d.project_company || "").trim() === TCS_COMPANY_NAME ? "TCS" : "Project",
+                });
+              }
+            })().catch(() => {})
+          )
+        );
+        records = records.map((record) => ({ ...record, ...(requirementInfo.get(record.jobId) || {}) }));
+        setJobApplicationStatus({ byJobId, fallback, records });
+      } catch (error) {
+        console.error("Error loading BO journey tracker status:", error);
+      } finally {
+        setTrackerLoading(false);
       }
     };
 
@@ -679,6 +636,165 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
   const boEmployeeOptions = boEmployees
     .map((employee) => `${employee.name}${employee.name && employee.email ? " - " : ""}${employee.email}`)
     .filter(Boolean);
+
+  // Referrer Name: a BO Member (picked from the users collection) or a BO
+  // Employee (picked from the HR directory, name only).
+  const employeeNames = useMemo(
+    () => [...new Set(boEmployees.map((employee) => String(employee.name || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)),
+    [boEmployees]
+  );
+  const memberNameOptions = useMemo(() => {
+    const seen = new Set();
+    const options = [];
+    memberRecords.forEach((record) => {
+      if (record.hasDisplayName === false) return;
+      const name = getMemberName(record);
+      if (!name || name === "No Name") return;
+      const phone = getMemberPhone(record) || "";
+      const label = phone ? `${name} — ${phone}` : name;
+      if (seen.has(label)) return;
+      seen.add(label);
+      options.push({ id: record.id, name, phone, label });
+    });
+    return options.sort((a, b) => a.name.localeCompare(b.name));
+  }, [memberRecords]);
+  const memberNameSet = useMemo(() => new Set(memberNameOptions.map((option) => option.name.toLowerCase())), [memberNameOptions]);
+  const memberOptionByLabel = useMemo(() => new Map(memberNameOptions.map((option) => [option.label, option])), [memberNameOptions]);
+  const memberOptionById = useMemo(() => new Map(memberNameOptions.map((option) => [option.id, option])), [memberNameOptions]);
+
+  // An error message when the referrer is not picked from the right list.
+  const checkReferrer = (draft) => {
+    const name = String(draft.referrerName || "").trim();
+    if (!draft.referrerType) return "Choose whether the referrer is a BO Member or a BO Employee.";
+    if (!name) {
+      return draft.referrerType === REFERRER_TYPES.member && String(draft.referrerSearch || "").trim()
+        ? "Pick the referrer from the members list (click a name in the suggestions)."
+        : "Select the referrer name.";
+    }
+    if (draft.referrerType === REFERRER_TYPES.member && memberNameSet.size && !memberNameSet.has(name.toLowerCase())) {
+      return "Pick the referrer from the members list.";
+    }
+    if (draft.referrerType === REFERRER_TYPES.employee && employeeNames.length && !employeeNames.includes(name)) {
+      return "Pick the referrer from the BO employee list.";
+    }
+    return "";
+  };
+
+  const renderReferrerPicker = (draft, update, compact = false) => {
+    const pad = compact ? "8px" : "12px";
+    const border = compact ? "1px solid #99f6e0" : "1px solid #cbd5e1";
+    const chooseType = (type) => {
+      if (draft.referrerType === type) return;
+      update("referrerType", type);
+      update("referrerName", "");
+      update("referrerMemberId", "");
+      update("referrerSearch", "");
+    };
+    const typeButton = (type, label) => {
+      const active = draft.referrerType === type;
+      return (
+        <button
+          type="button"
+          onClick={() => chooseType(type)}
+          aria-pressed={active}
+          style={{
+            padding: compact ? "5px 10px" : "8px 16px",
+            borderRadius: "8px",
+            border: active ? "1px solid #c2d45e" : "1px solid #cbd5e1",
+            background: active ? "#c2d45e" : "#fff",
+            color: active ? "#243014" : "#334155",
+            fontWeight: 600,
+            fontSize: compact ? "12px" : "13px",
+            cursor: "pointer",
+          }}
+        >
+          {label}
+        </button>
+      );
+    };
+    // keep an older saved name visible even if it is no longer in the HR list
+    const employeeOptions = draft.referrerName && !employeeNames.includes(draft.referrerName)
+      ? [draft.referrerName, ...employeeNames]
+      : employeeNames;
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          {typeButton(REFERRER_TYPES.member, "BO Member")}
+          {typeButton(REFERRER_TYPES.employee, "BO Employee")}
+        </div>
+        {draft.referrerType === REFERRER_TYPES.member && (draft.referrerName ? (
+          <div
+            role="status"
+            aria-label={`Selected referrer: ${draft.referrerName}`}
+            style={{
+              display: "flex", alignItems: "center", gap: "10px", padding: compact ? "6px 8px" : "10px 12px",
+              borderRadius: compact ? "6px" : "8px", border: "1px solid #86efac", background: "#f0fdf4",
+            }}
+          >
+            <span aria-hidden="true" style={{
+              flex: "0 0 auto", width: compact ? "18px" : "22px", height: compact ? "18px" : "22px", borderRadius: "50%",
+              background: "#16a34a", color: "#fff", display: "inline-flex", alignItems: "center", justifyContent: "center",
+              fontSize: compact ? "11px" : "13px", fontWeight: 700,
+            }}>✓</span>
+            <span style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1 }}>
+              <span style={{ fontWeight: 700, color: "#14532d", fontSize: compact ? "12px" : "14px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {draft.referrerName}
+              </span>
+              {(memberOptionById.get(draft.referrerMemberId)?.phone) && (
+                <span style={{ fontSize: compact ? "11px" : "12px", color: "#166534" }}>
+                  {memberOptionById.get(draft.referrerMemberId).phone}
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => { update("referrerName", ""); update("referrerMemberId", ""); update("referrerSearch", ""); }}
+              style={{
+                flex: "0 0 auto", border: "1px solid #86efac", background: "#fff", color: "#166534", borderRadius: "6px",
+                padding: compact ? "3px 8px" : "5px 12px", fontSize: compact ? "11px" : "12px", fontWeight: 600, cursor: "pointer",
+              }}
+            >
+              Change
+            </button>
+          </div>
+        ) : (
+          <input
+            type="text"
+            list="bo-members-datalist"
+            value={draft.referrerSearch || ""}
+            onChange={(e) => {
+              const picked = memberOptionByLabel.get(e.target.value);
+              if (picked) {
+                update("referrerName", picked.name);
+                update("referrerMemberId", picked.id);
+                update("referrerSearch", "");
+              } else {
+                update("referrerSearch", e.target.value);
+              }
+            }}
+            placeholder={memberNameOptions.length ? "Search member name or phone, then pick from the list..." : "Loading members..."}
+            aria-label="Referrer (BO member)"
+            style={{ width: "100%", padding: pad, borderRadius: compact ? "6px" : "8px", border, boxSizing: "border-box" }}
+          />
+        ))}
+        {draft.referrerType === REFERRER_TYPES.employee && (
+          <select
+            value={draft.referrerName}
+            onChange={(e) => update("referrerName", e.target.value)}
+            aria-label="Referrer (BO employee)"
+            style={{ width: "100%", padding: pad, borderRadius: compact ? "6px" : "8px", border, background: "#fff", boxSizing: "border-box" }}
+          >
+            <option value="">
+              {employeeNames.length ? "Select BO employee" : boEmployeesLoadFailed ? "Employee list unavailable" : "Loading employees..."}
+            </option>
+            {employeeOptions.map((name) => (
+              <option key={name} value={name}>{name}</option>
+            ))}
+          </select>
+        )}
+      </div>
+    );
+  };
 
   // "Logged By" is a free-text field backed by a datalist of "Name - email" options,
   // so a selection carries the email inline; a hand-typed name doesn't. Resolve either
@@ -773,6 +889,8 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
         referrerRating: Number(data.referrerRating) || 0,
         referrerRemarks: data.referrerRemarks || "-",
         referrerName: data.referrerName || "-",
+        referrerType: data.referrerType || "",
+        referrerMemberId: data.referrerMemberId || "",
       };
     });
     setSavedNotes(updated);
@@ -846,6 +964,10 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
       showToast("Please add a rating or remarks before saving.", "error");
       return;
     }
+    if (ratingType === RATING_TYPES.referrer) {
+      const referrerError = checkReferrer(ratingDraft);
+      if (referrerError) { showToast(referrerError, "error"); return; }
+    }
 
     setLoading(true);
     try {
@@ -865,6 +987,8 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
         referrerRating: Number(ratingDraft.referrerRating) || 0,
         referrerRemarks: String(ratingDraft.referrerRemarks || "").trim() || "-",
         referrerName: String(ratingDraft.referrerName || "").trim() || "-",
+        referrerType: ratingType === RATING_TYPES.referrer ? ratingDraft.referrerType || "" : "",
+        referrerMemberId: ratingType === RATING_TYPES.referrer && ratingDraft.referrerType === REFERRER_TYPES.member ? ratingDraft.referrerMemberId || "" : "",
         createdAt: serverTimestamp(),
         createdBy: "admin",
       });
@@ -952,6 +1076,9 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
       referrerRating: Number(note.referrerRating) || 0,
       referrerRemarks: note.referrerRemarks === "-" ? "" : note.referrerRemarks,
       referrerName: note.referrerName === "-" ? "" : note.referrerName,
+      referrerType: note.referrerType || "",
+      referrerMemberId: note.referrerMemberId || "",
+      referrerSearch: "",
     });
     setConfirmDeleteRatingId(null);
   };
@@ -967,6 +1094,10 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
 
   const saveEditRating = async () => {
     if (!editingRatingId || !editRatingDraft) return;
+    if (editRatingDraft.ratingType === RATING_TYPES.referrer) {
+      const referrerError = checkReferrer(editRatingDraft);
+      if (referrerError) { showToast(referrerError, "error"); return; }
+    }
     setLoading(true);
     try {
       await updateDoc(doc(db, "users", userId, "interactions", editingRatingId), {
@@ -978,6 +1109,8 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
         referrerRating: Number(editRatingDraft.referrerRating) || 0,
         referrerRemarks: String(editRatingDraft.referrerRemarks || "").trim() || "-",
         referrerName: String(editRatingDraft.referrerName || "").trim() || "-",
+        referrerType: editRatingDraft.ratingType === RATING_TYPES.referrer ? editRatingDraft.referrerType || "" : "",
+        referrerMemberId: editRatingDraft.ratingType === RATING_TYPES.referrer && editRatingDraft.referrerType === REFERRER_TYPES.member ? editRatingDraft.referrerMemberId || "" : "",
       });
       showToast("Rating updated successfully!", "success");
       cancelEditRating();
@@ -1006,6 +1139,169 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
     }
   };
 
+  // ---------- BO Journey: Journey Summary ----------
+  // One line per area. Every count can be clicked to show its details below
+  // it; any 0 is shown faded.
+  const journeyTrackerRecords = jobApplicationStatus.records || [];
+  const finalStatusOf = (record) => String(record?.finalStatus || "").trim().toLowerCase();
+  const shortlistedRecords = journeyTrackerRecords.filter((r) => SHORTLISTED_OR_LATER.has(finalStatusOf(r)));
+  const rejectedRecords = journeyTrackerRecords.filter((r) => finalStatusOf(r) === "rejected");
+  const joinedRecords = journeyTrackerRecords.filter((r) => JOINED_STATUSES.has(finalStatusOf(r)));
+  const attendedWorkshopList = [...appliedWorkshops.filter((w) => attendedWorkshopIds.has(w.id)), ...attendedExtras];
+
+  const journeyItemStyle = {
+    padding: "10px 14px", borderRadius: "10px", background: "#f8fafc", border: "1px solid #e2e8f0",
+    display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "8px", borderBottom: "1px solid #e2e8f0",
+  };
+  const statusPill = (text, colors) => (
+    <span style={{ padding: "2px 10px", borderRadius: "999px", fontSize: "11px", fontWeight: 700, ...colors }}>{text}</span>
+  );
+  const journeyList = (items, renderItem) =>
+    items.length === 0 ? (
+      <p style={{ color: "#9ca3af", fontStyle: "italic", fontSize: "13.5px", margin: 0 }}>None.</p>
+    ) : (
+      <div style={{ display: "flex", flexDirection: "column", gap: "8px", padding: 0, borderBottom: "none" }}>{items.map(renderItem)}</div>
+    );
+  const workshopRow = (w) => (
+    <div key={w.id} style={journeyItemStyle}>
+      <div style={{ padding: 0, borderBottom: "none" }}>
+        <div style={{ fontWeight: 600, color: "#1f2937" }}>{w.title}</div>
+        <div style={{ fontSize: "12.5px", color: "#166534" }}>{w.organizer} · {w.status}</div>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: "8px", padding: 0, borderBottom: "none" }}>
+        {attendedWorkshopIds.has(w.id)
+          ? statusPill("Attended", { backgroundColor: "#d1fae5", color: "#065f46" })
+          : statusPill("Not attended", { backgroundColor: "#f1f5f9", color: "#64748b" })}
+        <span style={{ fontSize: "12.5px", color: "#6b7280" }}>{formatDateText(w.date, "—")}</span>
+      </div>
+    </div>
+  );
+  const applicationRow = (app, tint) => {
+    const live = jobApplicationStatus.byJobId.get(app.id);
+    return (
+      <div key={app.id} style={journeyItemStyle}>
+        <div style={{ padding: 0, borderBottom: "none" }}>
+          <div style={{ fontWeight: 600, color: "#1f2937" }}>{app.title}</div>
+          <div style={{ fontSize: "12.5px", color: tint }}>{app.company} · {app.status}</div>
+          {live && (live.stage || live.finalStatus) && (
+            <div style={{ display: "flex", gap: "6px", alignItems: "center", marginTop: "6px", flexWrap: "wrap", padding: 0, borderBottom: "none" }}>
+              {live.stage && <span style={{ fontSize: "11px", color: "#64748b" }}>{live.stage}</span>}
+              {live.finalStatus && statusPill(live.finalStatus, getFinalStatusColors(live.finalStatus))}
+            </div>
+          )}
+        </div>
+        <div style={{ fontSize: "12.5px", color: "#6b7280", padding: 0, borderBottom: "none" }}>Applied: {formatDateDDMMMYYYY(app.appliedAt)}</div>
+      </div>
+    );
+  };
+  const trackerRow = (record, index) => (
+    <div key={record.applicationId || `${record.jobId || "app"}-${index}`} style={journeyItemStyle}>
+      <div style={{ padding: 0, borderBottom: "none" }}>
+        <div style={{ fontWeight: 600, color: "#1f2937" }}>{record.title || "Application (requirement not linked in the tracker)"}</div>
+        <div style={{ fontSize: "12.5px", color: "#475569" }}>
+          {[record.company, record.type, record.stage].filter(Boolean).join(" · ") || "—"}
+        </div>
+      </div>
+      <div style={{ padding: 0, borderBottom: "none" }}>{record.finalStatus && statusPill(record.finalStatus, getFinalStatusColors(record.finalStatus))}</div>
+    </div>
+  );
+  const allocationRow = (alloc) => (
+    <div key={alloc.id} style={journeyItemStyle}>
+      <div style={{ padding: 0, borderBottom: "none" }}>
+        <div style={{ fontWeight: 600, color: "#1f2937" }}>{alloc.title}</div>
+        <div style={{ fontSize: "12.5px", color: "#475569" }}>
+          {alloc.company} · {alloc.type}{alloc.city && alloc.city !== "—" ? ` · ${alloc.city}` : ""}
+        </div>
+      </div>
+      <div style={{ fontSize: "12.5px", color: "#6b7280", padding: 0, borderBottom: "none" }}>Allocated: {formatDateDDMMMYYYY(alloc.allocatedAt)}</div>
+    </div>
+  );
+
+  const journeySummary = [
+    [
+      { key: "workshops", label: "Workshops Applied", value: appliedWorkshops.length, color: "#166534", details: () => journeyList(appliedWorkshops, workshopRow) },
+      { key: "attended", label: "Attended", value: attendedWorkshopList.length, color: "#166534", details: () => journeyList(attendedWorkshopList, workshopRow) },
+    ],
+    [
+      { key: "jobs", label: "Job Applications", value: appliedJobs.length, color: "#0c4a6e", details: () => journeyList(appliedJobs, (a) => applicationRow(a, "#0c4a6e")) },
+      { key: "shortlisted", label: "Shortlistings", value: shortlistedRecords.length, color: "#0c4a6e", wait: trackerLoading, details: () => journeyList(shortlistedRecords, trackerRow) },
+      { key: "rejected", label: "Rejected", value: rejectedRecords.length, color: "#991b1b", wait: trackerLoading, details: () => journeyList(rejectedRecords, trackerRow) },
+      { key: "joined", label: "Placed / Joined", value: joinedRecords.length, color: "#0c4a6e", wait: trackerLoading, details: () => journeyList(joinedRecords, trackerRow) },
+    ],
+    [
+      { key: "projects", label: "Project Applications", value: appliedProjects.length, color: "#6b21a8", details: () => journeyList(appliedProjects, (a) => applicationRow(a, "#6b21a8")) },
+      { key: "tcs", label: "TCS Applications", value: appliedTcs.length, color: "#9a3412", details: () => journeyList(appliedTcs, (a) => applicationRow(a, "#9a3412")) },
+      { key: "allocations", label: "Allocations", value: memberAllocations.length, color: "#0f766e", wait: allocationsLoading, details: () => journeyList(memberAllocations, allocationRow) },
+    ],
+  ];
+  const allJourneyKeys = journeySummary.flat().map((item) => item.key);
+  const toggleJourneyItem = (key) =>
+    setOpenJourneyItems((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  const allJourneyOpen = allJourneyKeys.every((key) => openJourneyItems.has(key));
+
+  const renderJourneySummary = () => (
+    <div style={{ padding: "16px 20px", borderRadius: "12px", border: "1px solid #e2e8f0", background: "#fff", marginBottom: "16px" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "10px" }}>
+        <strong style={{ fontSize: "16px", color: "#1f2937" }}>Journey Summary</strong>
+        <button
+          type="button"
+          onClick={() => setOpenJourneyItems(allJourneyOpen ? new Set() : new Set(allJourneyKeys))}
+          style={{ border: "1px solid #cbd5e1", background: "#fff", color: "#334155", borderRadius: "8px", padding: "5px 12px", fontSize: "12.5px", fontWeight: 600, cursor: "pointer" }}
+        >
+          {allJourneyOpen ? "Hide all details" : "Show all details"}
+        </button>
+      </div>
+      <div style={{ fontSize: "12px", color: "#94a3b8", marginBottom: "10px" }}>Click any item to see its details.</div>
+      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+        {journeySummary.map((line, lineIndex) => {
+          const openInLine = line.filter((item) => openJourneyItems.has(item.key));
+          return (
+            <div key={lineIndex}>
+              <div style={{ fontSize: "14.5px", lineHeight: 1.7 }}>
+                {line.map((item, itemIndex) => {
+                  const pending = applicationsLoading || item.wait;
+                  const faded = !pending && item.value === 0;
+                  const open = openJourneyItems.has(item.key);
+                  return (
+                    <span key={item.key}>
+                      <button
+                        type="button"
+                        onClick={() => toggleJourneyItem(item.key)}
+                        aria-expanded={open}
+                        style={{
+                          border: "none", background: open ? "#f1f6d6" : "transparent", padding: "1px 4px", borderRadius: "6px",
+                          font: "inherit", cursor: "pointer",
+                          color: faded ? "#b8bec8" : pending ? "#94a3b8" : item.color, fontWeight: faded ? 500 : 700,
+                          textDecoration: open ? "none" : "underline dotted", textUnderlineOffset: "3px",
+                        }}
+                      >
+                        {item.label} ({pending ? "…" : item.value}) <span aria-hidden="true" style={{ fontSize: "10px" }}>{open ? "▾" : "▸"}</span>
+                      </button>
+                      {itemIndex < line.length - 1 && <span style={{ color: "#cbd5e1" }}>, </span>}
+                    </span>
+                  );
+                })}
+              </div>
+              {openInLine.map((item) => (
+                <div key={item.key} style={{ margin: "8px 0 6px", padding: "12px 14px", borderRadius: "10px", background: "#fcfdf7", border: "1px solid #e6eeb0" }}>
+                  <div style={{ fontSize: "13.5px", fontWeight: 700, color: item.color, marginBottom: "8px" }}>
+                    {item.label} ({applicationsLoading || item.wait ? "…" : item.value})
+                  </div>
+                  {applicationsLoading || item.wait ? <SkeletonLoader rows={2} compact /> : item.details()}
+                </div>
+              ))}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+
   return (
     <>
       {/* Shared autocomplete source for the "Logged By" / "Rated By" text inputs.
@@ -1016,6 +1312,13 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
           <option key={option} value={option} />
         ))}
       </datalist>
+      {(ratingDraft?.referrerType === REFERRER_TYPES.member || editRatingDraft?.referrerType === REFERRER_TYPES.member) && (
+        <datalist id="bo-members-datalist">
+          {memberNameOptions.map((option) => (
+            <option key={option.label} value={option.label} />
+          ))}
+        </datalist>
+      )}
 
       {/* Toast Notification */}
       {toast.show && (
@@ -1165,193 +1468,8 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
 
             {/* BO JOURNEY TAB - UPDATED */}
             {activeTab === "bojourney" && (
-              <div className="detail-grid">
-                <div
-                  style={{
-                    padding: "24px",
-                    backgroundColor: "#f0fdfa",
-                    borderRadius: "12px",
-                    border: "1px solid #99f6e0",
-                    textAlign: "center",
-                  }}
-                >
-                  <strong style={{ fontSize: "18px", display: "block", marginBottom: "16px" }}>
-                    Current Status
-                  </strong>
-
-                  {employmentLoading ? (
-                    <SkeletonLoader rows={3} compact />
-                  ) : !phoneNumber ? (
-                    <p style={{ color: "#dc2626" }}>
-                      Phone number not available â€“ cannot verify placement.
-                    </p>
-                  ) : currentEmployment === "TCS" ? (
-                    <div style={{ fontSize: "22px", fontWeight: "700", color: "#0d9488" }}>
-                      Currently working in TCS
-                    </div>
-                  ) : currentEmployment && typeof currentEmployment === "object" ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "10px", alignItems: "center" }}>
-                      <div style={{ fontSize: "22px", fontWeight: "700", color: "#0d9488" }}>
-                        Currently working in {currentEmployment.name}
-                      </div>
-                      <div style={{ fontSize: "16px", fontWeight: "700", color: "#0f766e" }}>
-                        Works in {currentEmployment.projects?.length || 0} project{(currentEmployment.projects?.length || 0) === 1 ? "" : "s"}
-                      </div>
-                      <div style={{ fontSize: "16px", fontWeight: "600", color: "#0f766e" }}>
-                        Projects: {formatCommaSeparatedValue(currentEmployment.projects)}
-                      </div>
-                    </div>
-                  ) : (
-                    <p style={{ color: "#6b7280", fontStyle: "italic", fontSize: "18px" }}>
-                      Not currently associated with any TCS/Jobs/Projects.
-                    </p>
-                  )}
-                </div>
-
-                <div style={{ marginTop: "32px" }}>
-                  <strong style={{ fontSize: "18px", display: "block", marginBottom: "16px", color: "#1f2937" }}>
-                    Allocations ({memberAllocations.length})
-                  </strong>
-                  {allocationsLoading ? (
-                    <SkeletonLoader rows={2} compact />
-                  ) : memberAllocations.length === 0 ? (
-                    <p style={{ color: "#9ca3af", fontStyle: "italic", fontSize: "14px", margin: 0 }}>Not allocated to any requirement yet.</p>
-                  ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                      {memberAllocations.map((alloc) => (
-                        <div key={alloc.id} style={{ padding: "12px 16px", borderRadius: "10px", background: "#f8fafc", border: "1px solid #e2e8f0", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
-                          <div>
-                            <div style={{ fontWeight: 600, color: "#1f2937" }}>{alloc.title}</div>
-                            <div style={{ fontSize: "12.5px", color: "#475569" }}>
-                              {alloc.company} · {alloc.type}
-                              {alloc.city && alloc.city !== "—" ? ` · ${alloc.city}` : ""}
-                            </div>
-                          </div>
-                          <div style={{ fontSize: "12.5px", color: "#6b7280" }}>Allocated: {formatDateDDMMMYYYY(alloc.allocatedAt)}</div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div style={{ marginTop: "32px" }}>
-                  <strong style={{ fontSize: "18px", display: "block", marginBottom: "16px", color: "#1f2937" }}>
-                    Applications
-                  </strong>
-
-                  {applicationsLoading ? (
-                    <SkeletonLoader rows={4} compact />
-                  ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
-                      {/* TCS projects (project_company === Tata Consultancy Services Pvt Ltd)
-                          are split out of Project Applications and shown here instead. */}
-                      <div>
-                        <div style={{ fontSize: "14px", fontWeight: 700, color: "#9a3412", marginBottom: "8px" }}>
-                          TCS Applications ({appliedTcs.length})
-                        </div>
-                        {appliedTcs.length === 0 ? (
-                          <p style={{ color: "#9ca3af", fontStyle: "italic", fontSize: "14px", margin: 0 }}>No TCS applications.</p>
-                        ) : (
-                          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                            {appliedTcs.map((app) => (
-                              <div key={app.id} style={{ padding: "12px 16px", borderRadius: "10px", background: "#fff7ed", border: "1px solid #fed7aa", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
-                                <div>
-                                  <div style={{ fontWeight: 600, color: "#1f2937" }}>{app.title}</div>
-                                  <div style={{ fontSize: "12.5px", color: "#9a3412" }}>{app.company} · {app.status}</div>
-                                </div>
-                                <div style={{ fontSize: "12.5px", color: "#6b7280" }}>Applied: {formatDateDDMMMYYYY(app.appliedAt)}</div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div>
-                        <div style={{ fontSize: "14px", fontWeight: 700, color: "#0c4a6e", marginBottom: "8px" }}>
-                          Job Applications ({appliedJobs.length})
-                        </div>
-                        {appliedJobs.length === 0 ? (
-                          <p style={{ color: "#9ca3af", fontStyle: "italic", fontSize: "14px", margin: 0 }}>No job applications.</p>
-                        ) : (
-                          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                            {appliedJobs.map((app) => {
-                              const liveStatus = jobApplicationStatus.byJobId.get(app.id) || jobApplicationStatus.fallback;
-                              return (
-                                <div key={app.id} style={{ padding: "12px 16px", borderRadius: "10px", background: "#f1f6d6", border: "1px solid #d9e49a", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
-                                  <div>
-                                    <div style={{ fontWeight: 600, color: "#1f2937" }}>{app.title}</div>
-                                    <div style={{ fontSize: "12.5px", color: "#0c4a6e" }}>{app.company} · {app.status}</div>
-                                    {liveStatus && (liveStatus.stage || liveStatus.finalStatus) && (
-                                      <div style={{ display: "flex", gap: "6px", alignItems: "center", marginTop: "6px", flexWrap: "wrap" }}>
-                                        {liveStatus.stage && <span style={{ fontSize: "11px", color: "#64748b" }}>{liveStatus.stage}</span>}
-                                        {liveStatus.finalStatus && (
-                                          <span
-                                            style={{
-                                              padding: "2px 10px",
-                                              borderRadius: "999px",
-                                              fontSize: "11px",
-                                              fontWeight: 700,
-                                              ...getFinalStatusColors(liveStatus.finalStatus),
-                                            }}
-                                          >
-                                            {liveStatus.finalStatus}
-                                          </span>
-                                        )}
-                                      </div>
-                                    )}
-                                  </div>
-                                  <div style={{ fontSize: "12.5px", color: "#6b7280" }}>Applied: {formatDateDDMMMYYYY(app.appliedAt)}</div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      <div>
-                        <div style={{ fontSize: "14px", fontWeight: 700, color: "#6b21a8", marginBottom: "8px" }}>
-                          Project Applications ({appliedProjects.length})
-                        </div>
-                        {appliedProjects.length === 0 ? (
-                          <p style={{ color: "#9ca3af", fontStyle: "italic", fontSize: "14px", margin: 0 }}>No project applications.</p>
-                        ) : (
-                          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                            {appliedProjects.map((app) => (
-                              <div key={app.id} style={{ padding: "12px 16px", borderRadius: "10px", background: "#faf5ff", border: "1px solid #e9d5ff", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
-                                <div>
-                                  <div style={{ fontWeight: 600, color: "#1f2937" }}>{app.title}</div>
-                                  <div style={{ fontSize: "12.5px", color: "#6b21a8" }}>{app.company} · {app.status}</div>
-                                </div>
-                                <div style={{ fontSize: "12.5px", color: "#6b7280" }}>Applied: {formatDateDDMMMYYYY(app.appliedAt)}</div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div>
-                        <div style={{ fontSize: "14px", fontWeight: 700, color: "#166534", marginBottom: "8px" }}>
-                          Workshop Applications ({appliedWorkshops.length})
-                        </div>
-                        {appliedWorkshops.length === 0 ? (
-                          <p style={{ color: "#9ca3af", fontStyle: "italic", fontSize: "14px", margin: 0 }}>No workshop applications.</p>
-                        ) : (
-                          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                            {appliedWorkshops.map((app) => (
-                              <div key={app.id} style={{ padding: "12px 16px", borderRadius: "10px", background: "#f0fdf4", border: "1px solid #bbf7d0", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
-                                <div>
-                                  <div style={{ fontWeight: 600, color: "#1f2937" }}>{app.title}</div>
-                                  <div style={{ fontSize: "12.5px", color: "#166534" }}>{app.organizer} · {app.status}</div>
-                                </div>
-                                <div style={{ fontSize: "12.5px", color: "#6b7280" }}>{formatDateText(app.date, "—")}</div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
+              <div>
+                {renderJourneySummary()}
               </div>
             )}
 
@@ -2081,19 +2199,8 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
                               Selected: {ratingDraft.referrerRating ? `${ratingDraft.referrerRating}/5` : "Not selected"}
                             </div>
                             <div style={{ marginTop: "14px" }}>
-                              <label style={{ fontSize: "13px", color: "#6b7280" }}>Referrer Name</label>
-                              <input
-                                type="text"
-                                value={ratingDraft.referrerName}
-                                onChange={(e) => updateRatingDraft("referrerName", e.target.value)}
-                                placeholder="Name of the referrer..."
-                                style={{
-                                  width: "100%",
-                                  padding: "12px",
-                                  borderRadius: "8px",
-                                  border: "1px solid #cbd5e1",
-                                }}
-                              />
+                              <label style={{ display: "block", fontSize: "13px", color: "#6b7280", marginBottom: "6px" }}>Referrer Name</label>
+                              {renderReferrerPicker(ratingDraft, updateRatingDraft)}
                             </div>
                             <div style={{ marginTop: "14px" }}>
                               <label style={{ fontSize: "13px", color: "#6b7280" }}>Referrer Remarks</label>
@@ -2227,12 +2334,7 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
                                     </td>
                                     <td style={{ padding: "12px 16px", verticalAlign: "top", borderBottom: "1px solid #e5e7eb", minWidth: "150px" }}>
                                       {editRatingDraft.ratingType === RATING_TYPES.referrer ? (
-                                        <input
-                                          type="text"
-                                          value={editRatingDraft.referrerName}
-                                          onChange={(e) => updateEditRatingDraft("referrerName", e.target.value)}
-                                          style={{ width: "100%", padding: "8px", borderRadius: "6px", border: "1px solid #99f6e0" }}
-                                        />
+                                        renderReferrerPicker(editRatingDraft, updateEditRatingDraft, true)
                                       ) : (
                                         "-"
                                       )}
@@ -2271,7 +2373,16 @@ export default function MemberDetailModal({ member, onClose, onOpenTag, onOpenPa
                                       </div>
                                     </td>
                                     <td style={{ padding: "12px 16px", verticalAlign: "top", borderBottom: "1px solid #e5e7eb" }}>
-                                      {note.ratingType === RATING_TYPES.referrer ? note.referrerName : "-"}
+                                      {note.ratingType === RATING_TYPES.referrer ? (
+                                        <>
+                                          {note.referrerName}
+                                          {note.referrerType && (
+                                            <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                                              {note.referrerType === REFERRER_TYPES.employee ? "BO Employee" : "BO Member"}
+                                            </div>
+                                          )}
+                                        </>
+                                      ) : "-"}
                                     </td>
                                     <td style={{ padding: "12px 16px", verticalAlign: "top", borderBottom: "1px solid #e5e7eb" }}>
                                       {note.ratedBy}
