@@ -19,6 +19,7 @@ import {
 } from "../firestoreClient";
 import { normalizeMemberRecord, getMemberName, getMemberPhone, getMemberEmail, getMemberCategory, parseMemberDate } from "../utils/memberFields";
 import RecordPager from "./RecordPager";
+import MemberSearchSelect from "./MemberSearchSelect";
 import SkeletonLoader from "./SkeletonLoader";
 import { formatDateDDMMMYYYY, formatDateText, formatDateTimeDDMMMYYYY } from "../utils/dateFormat";
 
@@ -694,7 +695,6 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     return options.sort((a, b) => a.name.localeCompare(b.name));
   }, [memberRecords]);
   const memberNameSet = useMemo(() => new Set(memberNameOptions.map((option) => option.name.toLowerCase())), [memberNameOptions]);
-  const memberOptionByLabel = useMemo(() => new Map(memberNameOptions.map((option) => [option.label, option])), [memberNameOptions]);
   const memberOptionById = useMemo(() => new Map(memberNameOptions.map((option) => [option.id, option])), [memberNameOptions]);
 
   // An error message when the referrer is not picked from the right list.
@@ -751,81 +751,94 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     const employeeOptions = draft.referrerName && !employeeNames.includes(draft.referrerName)
       ? [draft.referrerName, ...employeeNames]
       : employeeNames;
+    const clearPick = () => {
+      update("referrerName", "");
+      update("referrerMemberId", "");
+      update("referrerSearch", "");
+    };
+    // Green ✓ card shown once a referrer is picked (BO Member or BO Employee).
+    const selectedCard = (subtitle) => (
+      <div
+        role="status"
+        aria-label={`Selected referrer: ${draft.referrerName}`}
+        style={{
+          display: "flex", alignItems: "center", gap: "10px", padding: compact ? "6px 8px" : "10px 12px",
+          borderRadius: compact ? "6px" : "8px", border: "1px solid #86efac", background: "#f0fdf4",
+        }}
+      >
+        <span aria-hidden="true" style={{
+          flex: "0 0 auto", width: compact ? "18px" : "22px", height: compact ? "18px" : "22px", borderRadius: "50%",
+          background: "#16a34a", color: "#fff", display: "inline-flex", alignItems: "center", justifyContent: "center",
+          fontSize: compact ? "11px" : "13px", fontWeight: 700,
+        }}>✓</span>
+        <span style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1 }}>
+          <span style={{ fontWeight: 700, color: "#14532d", fontSize: compact ? "12px" : "14px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {draft.referrerName}
+          </span>
+          {subtitle && <span style={{ fontSize: compact ? "11px" : "12px", color: "#166534" }}>{subtitle}</span>}
+        </span>
+        <button
+          type="button"
+          onClick={clearPick}
+          style={{
+            flex: "0 0 auto", border: "1px solid #86efac", background: "#fff", color: "#166534", borderRadius: "6px",
+            padding: compact ? "3px 8px" : "5px 12px", fontSize: compact ? "11px" : "12px", fontWeight: 600, cursor: "pointer",
+          }}
+        >
+          Change
+        </button>
+      </div>
+    );
+    const fieldLabel = (text) => (
+      <div style={{ fontSize: compact ? "11.5px" : "13px", color: "#6b7280", marginBottom: compact ? "4px" : "6px" }}>{text}</div>
+    );
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: compact ? "8px" : "14px" }}>
+        <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
           {typeButton(REFERRER_TYPES.member, "BO Member")}
           {typeButton(REFERRER_TYPES.employee, "BO Employee")}
         </div>
-        {draft.referrerType === REFERRER_TYPES.member && (draft.referrerName ? (
-          <div
-            role="status"
-            aria-label={`Selected referrer: ${draft.referrerName}`}
-            style={{
-              display: "flex", alignItems: "center", gap: "10px", padding: compact ? "6px 8px" : "10px 12px",
-              borderRadius: compact ? "6px" : "8px", border: "1px solid #86efac", background: "#f0fdf4",
-            }}
-          >
-            <span aria-hidden="true" style={{
-              flex: "0 0 auto", width: compact ? "18px" : "22px", height: compact ? "18px" : "22px", borderRadius: "50%",
-              background: "#16a34a", color: "#fff", display: "inline-flex", alignItems: "center", justifyContent: "center",
-              fontSize: compact ? "11px" : "13px", fontWeight: 700,
-            }}>✓</span>
-            <span style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1 }}>
-              <span style={{ fontWeight: 700, color: "#14532d", fontSize: compact ? "12px" : "14px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {draft.referrerName}
-              </span>
-              {(memberOptionById.get(draft.referrerMemberId)?.phone) && (
-                <span style={{ fontSize: compact ? "11px" : "12px", color: "#166534" }}>
-                  {memberOptionById.get(draft.referrerMemberId).phone}
-                </span>
-              )}
-            </span>
-            <button
-              type="button"
-              onClick={() => { update("referrerName", ""); update("referrerMemberId", ""); update("referrerSearch", ""); }}
-              style={{
-                flex: "0 0 auto", border: "1px solid #86efac", background: "#fff", color: "#166534", borderRadius: "6px",
-                padding: compact ? "3px 8px" : "5px 12px", fontSize: compact ? "11px" : "12px", fontWeight: 600, cursor: "pointer",
-              }}
-            >
-              Change
-            </button>
+        {draft.referrerType === REFERRER_TYPES.member && (
+          <div>
+            {fieldLabel("Referrer Name")}
+            {draft.referrerName ? (
+              selectedCard(memberOptionById.get(draft.referrerMemberId)?.phone ? `BO Member · ${memberOptionById.get(draft.referrerMemberId).phone}` : "BO Member")
+            ) : (
+              <MemberSearchSelect
+                options={memberNameOptions}
+                compact={compact}
+                ariaLabel="Referrer (BO member)"
+                placeholder="Search member name or phone…"
+                onPick={(picked) => {
+                  update("referrerName", picked.name);
+                  update("referrerMemberId", picked.id);
+                  update("referrerSearch", "");
+                }}
+              />
+            )}
           </div>
-        ) : (
-          <input
-            type="text"
-            list="bo-members-datalist"
-            value={draft.referrerSearch || ""}
-            onChange={(e) => {
-              const picked = memberOptionByLabel.get(e.target.value);
-              if (picked) {
-                update("referrerName", picked.name);
-                update("referrerMemberId", picked.id);
-                update("referrerSearch", "");
-              } else {
-                update("referrerSearch", e.target.value);
-              }
-            }}
-            placeholder={memberNameOptions.length ? "Search member name or phone, then pick from the list..." : "Loading members..."}
-            aria-label="Referrer (BO member)"
-            style={{ width: "100%", padding: pad, borderRadius: compact ? "6px" : "8px", border, boxSizing: "border-box" }}
-          />
-        ))}
+        )}
         {draft.referrerType === REFERRER_TYPES.employee && (
-          <select
-            value={draft.referrerName}
-            onChange={(e) => update("referrerName", e.target.value)}
-            aria-label="Referrer (BO employee)"
-            style={{ width: "100%", padding: pad, borderRadius: compact ? "6px" : "8px", border, background: "#fff", boxSizing: "border-box" }}
-          >
-            <option value="">
-              {employeeNames.length ? "Select BO employee" : boEmployeesLoadFailed ? "Employee list unavailable" : "Loading employees..."}
-            </option>
-            {employeeOptions.map((name) => (
-              <option key={name} value={name}>{name}</option>
-            ))}
-          </select>
+          <div>
+            {fieldLabel("Referrer Name")}
+            {draft.referrerName ? (
+              selectedCard("BO Employee")
+            ) : (
+              <select
+                value={draft.referrerName}
+                onChange={(e) => update("referrerName", e.target.value)}
+                aria-label="Referrer (BO employee)"
+                style={{ width: "100%", padding: pad, borderRadius: compact ? "6px" : "8px", border, background: "#fff", boxSizing: "border-box" }}
+              >
+                <option value="">
+                  {employeeNames.length ? "Select BO employee" : boEmployeesLoadFailed ? "Employee list unavailable" : "Loading employees..."}
+                </option>
+                {employeeOptions.map((name) => (
+                  <option key={name} value={name}>{name}</option>
+                ))}
+              </select>
+            )}
+          </div>
         )}
       </div>
     );
@@ -986,17 +999,21 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     }
   };
 
+  // Stars chosen for the rating type of a draft (0 = none chosen yet).
+  const starsChosen = (draft) => {
+    if (draft.ratingType === RATING_TYPES.workRelated) return Number(draft.workRating) || 0;
+    if (draft.ratingType === RATING_TYPES.boEmployee) return Number(draft.boRating) || 0;
+    if (draft.ratingType === RATING_TYPES.referrer) return Number(draft.referrerRating) || 0;
+    return 0;
+  };
+  const SELECT_STARS_FIRST = "Please select a rating first (click 1 to 5 stars).";
+
   const handleSaveRating = async () => {
     if (!ratingDraft) return;
 
     const ratingType = ratingDraft.ratingType || RATING_TYPES.notRated;
-    const hasWorkRating = ratingType === RATING_TYPES.workRelated && Number(ratingDraft.workRating) > 0;
-    const hasBoRating = ratingType === RATING_TYPES.boEmployee && Number(ratingDraft.boRating) > 0;
-    const hasReferrerRating = ratingType === RATING_TYPES.referrer && Number(ratingDraft.referrerRating) > 0;
-    const hasRemarks = String(ratingDraft.boRemarks || "").trim() || String(ratingDraft.referrerRemarks || "").trim();
-
-    if (!hasWorkRating && !hasBoRating && !hasReferrerRating && !hasRemarks) {
-      showToast("Please add a rating or remarks before saving.", "error");
+    if (!starsChosen({ ...ratingDraft, ratingType })) {
+      showToast(SELECT_STARS_FIRST, "error");
       return;
     }
     if (ratingType === RATING_TYPES.referrer) {
@@ -1129,6 +1146,10 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
 
   const saveEditRating = async () => {
     if (!editingRatingId || !editRatingDraft) return;
+    if (!starsChosen(editRatingDraft)) {
+      showToast(SELECT_STARS_FIRST, "error");
+      return;
+    }
     if (editRatingDraft.ratingType === RATING_TYPES.referrer) {
       const referrerError = checkReferrer(editRatingDraft);
       if (referrerError) { showToast(referrerError, "error"); return; }
@@ -1380,13 +1401,6 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
           <option key={option} value={option} />
         ))}
       </datalist>
-      {(ratingDraft?.referrerType === REFERRER_TYPES.member || editRatingDraft?.referrerType === REFERRER_TYPES.member) && (
-        <datalist id="bo-members-datalist">
-          {memberNameOptions.map((option) => (
-            <option key={option.label} value={option.label} />
-          ))}
-        </datalist>
-      )}
 
       {/* Toast Notification */}
       {toast.show && (
@@ -2264,12 +2278,12 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
                             <div style={{ marginTop: "10px", fontSize: "13px", color: "#475569" }}>
                               Selected: {ratingDraft.referrerRating ? `${ratingDraft.referrerRating}/5` : "Not selected"}
                             </div>
-                            <div style={{ marginTop: "14px" }}>
-                              <label style={{ display: "block", fontSize: "13px", color: "#6b7280", marginBottom: "6px" }}>Referrer Name</label>
+                            <div style={{ marginTop: "22px", paddingTop: "18px", borderTop: "1px dashed #e2e8f0" }}>
+                              <label style={{ display: "block", fontSize: "13px", fontWeight: 700, color: "#334155", marginBottom: "10px" }}>Referrer</label>
                               {renderReferrerPicker(ratingDraft, updateRatingDraft)}
                             </div>
-                            <div style={{ marginTop: "14px" }}>
-                              <label style={{ fontSize: "13px", color: "#6b7280" }}>Referrer Remarks</label>
+                            <div style={{ marginTop: "22px" }}>
+                              <label style={{ display: "block", fontSize: "13px", color: "#6b7280", marginBottom: "6px" }}>Referrer Remarks</label>
                               <textarea
                                 value={ratingDraft.referrerRemarks}
                                 onChange={(e) => updateRatingDraft("referrerRemarks", e.target.value)}
