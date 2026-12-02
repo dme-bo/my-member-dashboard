@@ -893,6 +893,36 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     // Ticked rows (that are still in the filtered list) if any, otherwise everything filtered.
     const selectedForExport = sortedMembers.filter((member) => selectedMemberIds.has(member.id));
     const exportMembers = selectedForExport.length ? selectedForExport : sortedMembers;
+
+    // What each member applied to and when. With an engagement count clicked,
+    // only that area's columns; otherwise all of them.
+    const APPLICATION_COLUMNS = { TCS: "TCS", Project: "Projects", Job: "Jobs", Workshop: "Workshops" };
+    const typesForFilter = {
+      tcs: ["TCS"],
+      projects: ["Project"],
+      jobs: ["Job"],
+      shortlisted: ["Job"],
+      placed: ["Job"],
+      workshopsApplied: ["Workshop"],
+      workshops: ["Workshop"],
+    };
+    const exportTypes = engagement ? typesForFilter[engagementFilter] || Object.keys(APPLICATION_COLUMNS) : [];
+    const formatDate = (ms) => {
+      if (ms == null) return "—";
+      const d = new Date(ms);
+      return `${String(d.getDate()).padStart(2, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${d.getFullYear()}`;
+    };
+    const applicationColumns = (memberId) => {
+      const byType = engagement?.applications.get(memberId);
+      const row = {};
+      exportTypes.forEach((type) => {
+        const list = byType?.[type] || [];
+        row[`${APPLICATION_COLUMNS[type]} Applied`] = list.map((item) => item.title).join("; ");
+        row[`${APPLICATION_COLUMNS[type]} Applied Date`] = list.map((item) => formatDate(item.at)).join("; ");
+      });
+      return row;
+    };
+
     const dataToExport = exportMembers.map((member) => ({
       Name: getMemberName(member),
       Rating: member.__rating ? formatRating(member.__rating) : "",
@@ -908,6 +938,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       Experience: getMemberExperience(member) || "",
       Status: member.status || "",
       "Placement Status": member.isPlaced ? "Placed" : "Active",
+      ...applicationColumns(member.id),
     }));
 
     const XLSX = await import("xlsx");
@@ -989,8 +1020,10 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     `}</style>
       {/* Header band: title/Reset+Export, then search+Filters/Group By/Favorites, then total count+pagination+view toggle */}
       <div className="page-header-band" style={{ background: "#fff" }}>
-        {/* Row 1: title, Reset Filters (Export lives in the Action menu once rows are ticked) */}
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "16px" }}>
+        {/* Row 1: title + engagement breakdown in one wrapper, so the band keeps
+            its three children (App.css styles the pager row as :nth-child(3)). */}
+        <div style={{ height: "auto", display: "block" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "12px", minHeight: "34px" }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: "12px" }}>
             <h1 style={{ margin: 0, fontSize: "28px", fontWeight: 600, color: "#111827", letterSpacing: "-0.01em" }}>Members Master List</h1>
             <span style={{ fontSize: "14px", color: "#64748b", fontWeight: 400 }}>
@@ -1013,7 +1046,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         </div>
 
         {/* Engagement breakdown — Sourcing / P2P have no data source yet, so they read 0 */}
-        <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 4px", fontSize: "13px", color: "#475569", marginTop: "-8px", marginBottom: "16px" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 4px", fontSize: "13px", color: "#475569", marginTop: "6px" }}>
           {[
             ["TCS", "tcs", engagementSummary?.tcs],
             ["Projects", "projects", engagementSummary?.projects],
@@ -1042,6 +1075,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
               </span>
             );
           })}
+        </div>
         </div>
 
         {/* Row 2: search, Filters / Group By / Favorites */}
