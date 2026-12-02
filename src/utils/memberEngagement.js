@@ -1,0 +1,119 @@
+// Member engagement for the Members Master List summary line.
+//
+// Which members have engaged with BO, per area. Same rules as the member
+// detail popup's BO Journey tab, but computed for every member at once:
+//   - Projects / TCS: applied in the member app (users/{uid}/projects_applied),
+//     split by project_company === TCS (see requirementApplicants.js).
+//   - Workshops attended: marked Present on the training session, or in the
+//     workshop's app attendance list and not hand-marked Absent.
+//   - Allocations: CV allocated to a requirement (allocations.userId).
+//   - Jobs shortlisted / placed: the external recruitment tracker's
+//     finalStatus. That feed takes ~40s, so it is loaded separately and the
+//     summary fills those numbers in when it arrives.
+// Only data linked by member id is counted (no phone matching of legacy forms).
+import { collection, collectionGroup, db, getDocs, query, select } from "../firestoreClient";
+import { loadRequirementApplicants } from "./requirementApplicants";
+
+// Recruitment tracker final statuses — keep in step with MemberDetailModal.
+export const SHORTLISTED_OR_LATER = new Set(["shortlisted", "selected", "ol received", "ol accepted", "ol not received", "joined", "not joined", "left"]);
+export const JOINED_STATUSES = new Set(["joined", "left"]); // "Left" = had joined, then left
+
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
+const memberIdOf = (snapDoc) => {
+  const data = snapDoc.data() || {};
+  return data.user_id || data.uid || data.userId || snapDoc.id;
+};
+
+// Cache helper: one shared in-flight request, reused for CACHE_TTL_MS, retried after a failure.
+const cached = (fetcher) => {
+  let entry = null; // { at, promise }
+  return () => {
+    if (entry && Date.now() - entry.at < CACHE_TTL_MS) return entry.promise;
+    const promise = fetcher();
+    entry = { at: Date.now(), promise };
+    promise.catch(() => { entry = null; });
+    return promise;
+  };
+};
+
+async function fetchFirestoreEngagement() {
+  const [requirementData, workshopAppliedSnap, attendanceSnap, sessionsSnap, allocationsSnap] = await Promise.all([
+    loadRequirementApplicants(),
+    getDocs(query(collectionGroup(db, "workshop_users_applied"), select("user_id", "uid", "userId"))),
+    getDocs(query(collectionGroup(db, "attendance"), select("user_id", "uid", "userId"))),
+    getDocs(query(collection(db, "trainingsessions"), select("workshopId", "attendance"))),
+    getDocs(query(collection(db, "allocations"), select("userId"))),
+  ]);
+
+  const jobs = new Set();
+  const projects = new Set();
+  const tcs = new Set();
+  requirementData.labelsByMember.forEach((labels, memberId) => {
+    labels.forEach((label) => {
+      if (label.startsWith("Job:")) jobs.add(memberId);
+      else if (label.startsWith("TCS:")) tcs.add(memberId);
+      else if (label.startsWith("Project:")) projects.add(memberId);
+    });
+  });
+
+  // workshop/session id -> Map(member id -> "present" | "absent") hand-marked on the session
+  const handMarked = new Map();
+  sessionsSnap.docs.forEach((sessionDoc) => {
+    const session = sessionDoc.data() || {};
+    const key = session.workshopId || sessionDoc.id;
+    Object.entries(session.attendance || {}).forEach(([memberId, mark]) => {
+      if (!mark?.status) return;
+      if (!handMarked.has(key)) handMarked.set(key, new Map());
+      handMarked.get(key).set(memberId, mark.status);
+    });
+  });
+
+  const attendedKeys = new Set(); // "workshopId|memberId"
+  attendanceSnap.docs.forEach((attendanceDoc) => {
+    const workshopRef = attendanceDoc.ref.parent?.parent;
+    if (workshopRef?.parent?.id !== "workshopsmaster") return; // other "attendance" subcollections
+    const memberId = memberIdOf(attendanceDoc);
+    if (handMarked.get(workshopRef.id)?.get(memberId) === "absent") return;
+    attendedKeys.add(`${workshopRef.id}|${memberId}`);
+  });
+  handMarked.forEach((marks, workshopId) => {
+    marks.forEach((status, memberId) => {
+      if (status === "present") attendedKeys.add(`${workshopId}|${memberId}`);
+    });
+  });
+  const workshops = new Set();
+  attendedKeys.forEach((key) => workshops.add(key.slice(key.indexOf("|") + 1)));
+
+  const workshopsApplied = new Set();
+  workshopAppliedSnap.docs.forEach((appliedDoc) => {
+    if (appliedDoc.ref.parent?.parent?.parent?.id !== "workshopsmaster") return;
+    workshopsApplied.add(memberIdOf(appliedDoc));
+  });
+
+  const allocated = new Set();
+  allocationsSnap.docs.forEach((allocDoc) => {
+    const memberId = allocDoc.data()?.userId;
+    if (memberId) allocated.add(memberId);
+  });
+
+  return { jobs, projects, tcs, workshops, workshopsApplied, allocated };
+}
+
+async function fetchTrackerEngagement() {
+  const response = await fetch("/api/candidate-status");
+  if (!response.ok) throw new Error(`candidate-status ${response.status}`);
+  const body = await response.json();
+  const shortlisted = new Set();
+  const placed = new Set();
+  (body?.candidates || []).forEach((record) => {
+    if (!record?.userId) return;
+    const status = String(record.finalStatus || "").trim().toLowerCase();
+    if (SHORTLISTED_OR_LATER.has(status)) shortlisted.add(record.userId);
+    if (JOINED_STATUSES.has(status)) placed.add(record.userId);
+  });
+  return { shortlisted, placed };
+}
+
+export const loadFirestoreEngagement = cached(fetchFirestoreEngagement);
+export const loadTrackerEngagement = cached(fetchTrackerEngagement);

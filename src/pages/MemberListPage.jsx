@@ -27,6 +27,7 @@ import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
 import SortArrow from "../components/SortArrow";
 import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
+import { loadFirestoreEngagement, loadTrackerEngagement } from '../utils/memberEngagement';
 
 
 // ─── Module-level cache for this page's supporting fetches ───────────────────
@@ -40,12 +41,12 @@ import useCollapsedGroups from '../hooks/useCollapsedGroups';
 let tagsCache = null; // { timestamp, tags }
 
 // ─── Virtual list constants ───────────────────────────────────────────────────
-// checkbox | Name | Rating | Mobile | Category | Service | Rank | State | City
+// checkbox | Name | Rating | Mobile | Category | Service | Rank | State | City | Engagements
 // Tags / Regional Partner actions live in the member detail modal.
-const GRID_TEMPLATE = "36px minmax(130px, 1.6fr) minmax(92px, 0.8fr) minmax(124px, 1fr) minmax(88px, 1fr) minmax(70px, 0.8fr) minmax(62px, 0.7fr) minmax(120px, 1.2fr) minmax(100px, 1.2fr)";
+const GRID_TEMPLATE = "36px minmax(130px, 1.6fr) minmax(92px, 0.8fr) minmax(124px, 1fr) minmax(88px, 1fr) minmax(70px, 0.8fr) minmax(62px, 0.7fr) minmax(120px, 1.2fr) minmax(100px, 1.2fr) 124px";
 // Sum of the fixed columns + Name's minimum; below this the table scrolls
 // horizontally instead of clipping the Tags / Regional Partner columns.
-const LIST_MIN_WIDTH = 822;
+const LIST_MIN_WIDTH = 946;
 const ROW_HEIGHT = 49;
 
 // The rows scroll vertically and their scrollbar takes space from the row grid, while
@@ -62,7 +63,7 @@ const measureScrollbarWidth = () => {
   return width;
 };
 const SCROLLBAR_WIDTH = measureScrollbarWidth();
-const COL_HEADERS = ["Name", "Rating", "Mobile", "Category", "Service", "Rank", "State", "City"];
+const COL_HEADERS = ["Name", "Rating", "Mobile", "Category", "Service", "Rank", "State", "City", "Engagements"];
 
 // Sort key + value accessor per column heading. Default order (from
 // useMemberFilters) is name ascending, so "name"/"asc" is the initial sort.
@@ -111,6 +112,18 @@ const emptyPartnerCriteria = () =>
 const GROUP_HEADER_HEIGHT = 40;
 const KANBAN_CARD_ROW_HEIGHT = 212;
 const KANBAN_CARD_MIN_WIDTH = 240;
+
+// Clickable engagement count in the header (filters the list to those members).
+const engagementChipStyle = (active, clickable) => ({
+  border: "none",
+  borderRadius: "999px",
+  padding: "2px 8px",
+  fontSize: "13px",
+  fontFamily: "inherit",
+  background: active ? "#c2d45e" : "transparent",
+  color: active ? "#111827" : "#475569",
+  cursor: clickable || active ? "pointer" : "default",
+});
 
 const cellStyle = {
   padding: "0 10px",
@@ -169,7 +182,7 @@ const GroupHeaderRow = React.memo(({ style, group, collapsed, onToggle }) => (
 ));
 
 const VirtualRow = React.memo(({ index, style, data }) => {
-  const { items, onMemberClick, collapsedGroups, onToggleGroup, selectedIds, onToggleSelect } = data;
+  const { items, onMemberClick, onViewJourney, collapsedGroups, onToggleGroup, selectedIds, onToggleSelect } = data;
   const member = items[index];
 
   if (member.__type === "group") {
@@ -209,6 +222,15 @@ const VirtualRow = React.memo(({ index, style, data }) => {
       <div style={cellStyle}>{member.rank || "—"}</div>
       <div style={cellStyle}>{member.state || "—"}</div>
       <div style={cellStyle}>{member.city || "—"}</div>
+      <div style={{ padding: "0 10px" }}>
+        <button
+          type="button"
+          onClick={(e) => { e.stopPropagation(); onViewJourney(member); }}
+          style={{ background: "none", border: "none", padding: 0, color: "#1976d2", fontSize: "12px", fontWeight: 600, cursor: "pointer", textDecoration: "underline", whiteSpace: "nowrap" }}
+        >
+          View details
+        </button>
+      </div>
     </div>
   );
 });
@@ -483,12 +505,70 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   // (name ascending) is already how filteredMembers comes back, so skip the
   // re-sort in that case to keep today's order exactly.
   const { sort, toggleSort } = useTableSort(DEFAULT_MEMBER_SORT);
-  const sortedMembers = useMemo(
+  const baseSortedMembers = useMemo(
     () =>
       sort.key === DEFAULT_MEMBER_SORT.key && sort.dir === DEFAULT_MEMBER_SORT.dir
         ? filteredMembers
         : sortRows(filteredMembers, sort, MEMBER_SORT_ACCESSORS),
     [filteredMembers, sort]
+  );
+
+  // Engagement summary under the title, for the members matching the filters.
+  // Firestore counts load first; the recruitment tracker (shortlisted /
+  // placed) takes ~40s and fills in after. Clicking a count narrows the list
+  // to those members (engagementFilter); clicking it again clears it.
+  const [engagementFilter, setEngagementFilter] = useState(null);
+  const [engagement, setEngagement] = useState(null);
+  const [trackerEngagement, setTrackerEngagement] = useState(null); // null = loading, false = failed
+  useEffect(() => {
+    let cancelled = false;
+    loadFirestoreEngagement()
+      .then((data) => { if (!cancelled) setEngagement(data); })
+      .catch((error) => console.error("Error loading member engagement:", error));
+    loadTrackerEngagement()
+      .then((data) => { if (!cancelled) setTrackerEngagement(data); })
+      .catch((error) => {
+        console.error("Error loading recruitment tracker engagement:", error);
+        if (!cancelled) setTrackerEngagement(false);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  // member id -> which engagement buckets it falls in
+  const engagementFlags = useCallback(
+    (id) => {
+      const tracker = trackerEngagement || null;
+      const flags = {
+        jobs: engagement.jobs.has(id),
+        tcs: engagement.tcs.has(id),
+        projects: engagement.projects.has(id),
+        workshops: engagement.workshops.has(id),
+        workshopsApplied: engagement.workshopsApplied.has(id),
+        shortlisted: !!tracker?.shortlisted.has(id),
+        placed: !!tracker?.placed.has(id),
+      };
+      flags.engaged = flags.jobs || flags.tcs || flags.projects || flags.workshops || flags.shortlisted || flags.placed || engagement.allocated.has(id);
+      return flags;
+    },
+    [engagement, trackerEngagement]
+  );
+
+  const engagementSummary = useMemo(() => {
+    if (!engagement) return null;
+    const counts = { engaged: 0, jobs: 0, tcs: 0, projects: 0, shortlisted: 0, placed: 0, workshops: 0, workshopsApplied: 0 };
+    baseSortedMembers.forEach((member) => {
+      const flags = engagementFlags(member.id);
+      Object.keys(counts).forEach((key) => { if (flags[key]) counts[key] += 1; });
+    });
+    return counts;
+  }, [engagement, engagementFlags, baseSortedMembers]);
+
+  const sortedMembers = useMemo(
+    () =>
+      engagementFilter && engagement
+        ? baseSortedMembers.filter((member) => engagementFlags(member.id)[engagementFilter])
+        : baseSortedMembers,
+    [engagementFilter, engagement, engagementFlags, baseSortedMembers]
   );
 
   const totalItems = sortedMembers.length;
@@ -542,8 +622,8 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     });
   };
   const selectedVisibleCount = useMemo(
-    () => filteredMembers.reduce((count, member) => (selectedMemberIds.has(member.id) ? count + 1 : count), 0),
-    [filteredMembers, selectedMemberIds]
+    () => sortedMembers.reduce((count, member) => (selectedMemberIds.has(member.id) ? count + 1 : count), 0),
+    [sortedMembers, selectedMemberIds]
   );
 
   const kanbanSourceItems = groupBy ? groupedFlatItems : sortedMembers;
@@ -723,17 +803,23 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     (member) => onMemberClick(member, { openTagModal, openPartnerModal }, memberNavListRef.current),
     [onMemberClick, openTagModal, openPartnerModal]
   );
+  // Engagements column: open the same popup straight on its BO Journey tab.
+  const openMemberJourney = useCallback(
+    (member) => onMemberClick(member, { openTagModal, openPartnerModal }, memberNavListRef.current, "bojourney"),
+    [onMemberClick, openTagModal, openPartnerModal]
+  );
 
   const virtualRowItemData = useMemo(
     () => ({
       items: listSourceItems,
       onMemberClick: openMemberDetail,
+      onViewJourney: openMemberJourney,
       collapsedGroups,
       onToggleGroup: toggleGroupCollapsed,
       selectedIds: selectedMemberIds,
       onToggleSelect: toggleSelectMember,
     }),
-    [listSourceItems, openMemberDetail, collapsedGroups, toggleGroupCollapsed, selectedMemberIds, toggleSelectMember]
+    [listSourceItems, openMemberDetail, openMemberJourney, collapsedGroups, toggleGroupCollapsed, selectedMemberIds, toggleSelectMember]
   );
 
   const kanbanRowItemData = useMemo(
@@ -805,8 +891,8 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   // Export to Excel (XLSX)
   const handleExportXLSX = async () => {
     // Ticked rows (that are still in the filtered list) if any, otherwise everything filtered.
-    const selectedForExport = filteredMembers.filter((member) => selectedMemberIds.has(member.id));
-    const exportMembers = selectedForExport.length ? selectedForExport : filteredMembers;
+    const selectedForExport = sortedMembers.filter((member) => selectedMemberIds.has(member.id));
+    const exportMembers = selectedForExport.length ? selectedForExport : sortedMembers;
     const dataToExport = exportMembers.map((member) => ({
       Name: getMemberName(member),
       Rating: member.__rating ? formatRating(member.__rating) : "",
@@ -907,12 +993,55 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "16px" }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: "12px" }}>
             <h1 style={{ margin: 0, fontSize: "28px", fontWeight: 600, color: "#111827", letterSpacing: "-0.01em" }}>Members Master List</h1>
-            <span style={{ fontSize: "14px", color: "#64748b", fontWeight: 400 }}>{totalItems.toLocaleString()} Members</span>
+            <span style={{ fontSize: "14px", color: "#64748b", fontWeight: 400 }}>
+              {baseSortedMembers.length.toLocaleString()} Members;{" "}
+              <button
+                type="button"
+                disabled={!engagementSummary}
+                onClick={() => setEngagementFilter((current) => (current === "engaged" ? null : "engaged"))}
+                title={engagementFilter === "engaged" ? "Show all members" : "Show engaged members"}
+                style={engagementChipStyle(engagementFilter === "engaged", !!engagementSummary)}
+              >
+                {(engagementSummary?.engaged || 0).toLocaleString()} Engaged
+              </button>
+            </span>
           </div>
-          <button onClick={clearFilters} style={headerButtonStyle}>
+          <button onClick={() => { setEngagementFilter(null); clearFilters(); }} style={headerButtonStyle}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
             Reset Filters
           </button>
+        </div>
+
+        {/* Engagement breakdown — Sourcing / P2P have no data source yet, so they read 0 */}
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 4px", fontSize: "13px", color: "#475569", marginTop: "-8px", marginBottom: "16px" }}>
+          {[
+            ["TCS", "tcs", engagementSummary?.tcs],
+            ["Projects", "projects", engagementSummary?.projects],
+            ["Jobs applied", "jobs", engagementSummary?.jobs],
+            ["Jobs shortlisted", "shortlisted", trackerEngagement ? engagementSummary?.shortlisted : 0],
+            ["Jobs placed", "placed", trackerEngagement ? engagementSummary?.placed : 0],
+            ["Workshops applied", "workshopsApplied", engagementSummary?.workshopsApplied],
+            ["Workshops attended", "workshops", engagementSummary?.workshops],
+            ["Sourcing", null, 0],
+            ["P2P", null, 0],
+          ].map(([label, key, value], index, all) => {
+            const clickable = !!key && typeof value === "number" && value > 0;
+            const active = !!key && engagementFilter === key;
+            return (
+              <span key={label} style={{ display: "inline-flex", alignItems: "center" }}>
+              <button
+                type="button"
+                disabled={!clickable && !active}
+                onClick={() => setEngagementFilter((current) => (current === key ? null : key))}
+                title={active ? "Show all members" : clickable ? `Show members: ${label}` : undefined}
+                style={engagementChipStyle(active, clickable)}
+              >
+                {label} <strong style={{ color: "#111827" }}>{(value || 0).toLocaleString()}</strong>
+              </button>
+              {index < all.length - 1 && <span aria-hidden="true">;</span>}
+              </span>
+            );
+          })}
         </div>
 
         {/* Row 2: search, Filters / Group By / Favorites */}
@@ -1036,7 +1165,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
                 </div>
                 {COL_HEADERS.map((col) => {
                   const sortKey = COL_SORT_KEYS[col];
-                  const headerProps = sortHeaderProps(sortKey, sort, toggleSort);
+                  const headerProps = sortKey ? sortHeaderProps(sortKey, sort, toggleSort) : { style: {} };
                   return (
                     <div key={col} {...headerProps} style={{ padding: "0 10px", color: "#000000", fontWeight: 600, fontSize: "13px", textAlign: "left", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", ...headerProps.style }}>
                       {col}
@@ -1050,7 +1179,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
             <div ref={listBoxRef} style={{ flex: "1 1 auto", minHeight: 0, minWidth: viewMode === "list" ? LIST_MIN_WIDTH : undefined }}>
             {!isMembersLoaded ? (
               <TableLoadingSpinner label={loadProgress > 0 ? `Loading members — ${loadProgress}%` : "Loading members…"} />
-            ) : filteredMembers.length === 0 ? (
+            ) : sortedMembers.length === 0 ? (
               <div style={{ padding: "48px 20px", textAlign: "center", color: "#94a3b8", fontSize: "14px" }}>
                 No members match your filters
               </div>

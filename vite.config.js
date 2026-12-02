@@ -7,7 +7,7 @@ function allocationEmailDevApi() {
     name: 'allocation-email-dev-api',
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
-        const DEV_EMAIL_ROUTES = { '/api/send-allocation-email': './api/send-allocation-email.js', '/api/send-workshop-feedback': './api/_lib/handlers/send-workshop-feedback.js', '/api/send-workshop-reminders': './api/_lib/handlers/send-workshop-reminders.js','/api/drive-upload': './api/_lib/handlers/drive-upload.js', '/api/send-workshop-message': './api/_lib/handlers/send-workshop-message.js' }
+        const DEV_EMAIL_ROUTES = { '/api/send-allocation-email': './api/send-allocation-email.js', '/api/send-workshop-feedback': './api/_lib/handlers/send-workshop-feedback.js', '/api/send-workshop-reminders': './api/_lib/handlers/send-workshop-reminders.js','/api/drive-upload': './api/_lib/handlers/drive-upload.js', '/api/send-workshop-message': './api/_lib/handlers/send-workshop-message.js', '/api/fetch-community-jobs': './api/_lib/handlers/fetch-community-jobs.js' }
         if (req.method !== 'POST' || !DEV_EMAIL_ROUTES[req.url]) {
           return next()
         }
@@ -336,7 +336,7 @@ function parseCommunityJobPhotosDevApi() {
             Object.assign(process.env, env)
 
             req.body = rawBody ? JSON.parse(rawBody) : {}
-            const { default: handler } = await import('./api/parse-community-job-photos.js')
+            const { default: handler } = await import('./api/_lib/handlers/parse-community-job-photos.js')
             const shimRes = {
               statusCode: 200,
               setHeader: (...args) => res.setHeader(...args),

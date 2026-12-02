@@ -26,6 +26,8 @@ import {
 
 // Escalations is hidden from the menu for now; the /interactions route still works.
 const SHOW_ESCALATIONS = false;
+// Job Review is hidden from the menu for now; the /job-review route still works.
+const SHOW_JOB_REVIEW = false;
 
 function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }) {
   const location = useLocation();
@@ -34,6 +36,7 @@ function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }) {
   const isMemberLocationActive = location.pathname === "/member-location";
   const isRequirementsActive = location.pathname === "/requirements";
   const isCommunityJobsActive = location.pathname === "/community-jobs";
+  const isJobReviewActive = location.pathname === "/job-review";
   const isInteractionsActive = location.pathname === "/interactions";
   const isRegimentalCentersActive = location.pathname === "/regimental-centers";
   const isTrainingActive = location.pathname === "/training";
@@ -130,6 +133,13 @@ function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }) {
           <LuBriefcaseBusiness className="menu-icon" />
           <span>Community Jobs</span>
         </NavLink>
+
+        {SHOW_JOB_REVIEW && (
+          <NavLink to="/job-review" className={`menu-item ${isJobReviewActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
+            <LuBriefcase className="menu-icon" />
+            <span>Job Review</span>
+          </NavLink>
+        )}
 
         {SHOW_ESCALATIONS && (
           <NavLink to="/interactions" className={`menu-item ${isInteractionsActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>

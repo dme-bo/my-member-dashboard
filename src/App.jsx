@@ -56,6 +56,7 @@ const RecruitmentPage     = lazyWithReloadOnStaleChunk(() => import("./pages/Rec
 const ProjectsPage        = lazyWithReloadOnStaleChunk(() => import("./pages/ProjectsPage"));
 const RequirementsPage    = lazyWithReloadOnStaleChunk(() => import("./pages/RequirementsPage"));
 const CommunityJobsPage   = lazyWithReloadOnStaleChunk(() => import("./pages/CommunityJobsPage"));
+const JobReviewPage       = lazyWithReloadOnStaleChunk(() => import("./pages/JobReviewPage"));
 const InteractionPage     = lazyWithReloadOnStaleChunk(() => import("./pages/InteractionPage"));
 const FinanceUploadPage   = lazyWithReloadOnStaleChunk(() => import("./pages/FinanceUploadPage"));
 const RegimentalCenterPage = lazyWithReloadOnStaleChunk(() => import("./pages/RegimentalCenterPage"));
@@ -120,11 +121,11 @@ function Layout() {
   // and the tab it is on, kept while moving between members.
   const [memberNavList, setMemberNavList]     = useState(null);
   const [memberTab, setMemberTab]             = useState("personal");
-  const openMember = (member, actions, list) => {
+  const openMember = (member, actions, list, tab = "personal") => {
     setSelectedMember(member);
     setMemberActions(actions || null);
     setMemberNavList(Array.isArray(list) && list.length ? list : null);
-    setMemberTab("personal");
+    setMemberTab(tab);
   };
   const [expandedMenu,   setExpandedMenu]     = useState(null);
   const [memberRecords,  setMemberRecords]    = useState([]);
@@ -317,6 +318,7 @@ function Layout() {
                 </ErrorBoundary>
               }
             />
+            <Route path="/job-review" element={<ErrorBoundary><JobReviewPage /></ErrorBoundary>} />
             <Route
               path="/interactions"
               element={
