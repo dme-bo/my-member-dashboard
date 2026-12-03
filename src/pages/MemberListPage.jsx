@@ -534,13 +534,16 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     return () => { cancelled = true; };
   }, []);
 
-  // member id -> which engagement buckets it falls in
+  // member -> which engagement buckets it falls in.
+  // TCS = applied to a TCS project in the app, or tagged "TCS" (e.g. from the TCS manpower sheet).
   const engagementFlags = useCallback(
-    (id) => {
+    (member) => {
+      const id = member.id;
       const tracker = trackerEngagement || null;
+      const taggedTcs = Array.isArray(member.tags) && member.tags.some((tag) => String(tag).trim().toLowerCase() === "tcs");
       const flags = {
         jobs: engagement.jobs.has(id),
-        tcs: engagement.tcs.has(id),
+        tcs: engagement.tcs.has(id) || taggedTcs,
         projects: engagement.projects.has(id),
         workshops: engagement.workshops.has(id),
         workshopsApplied: engagement.workshopsApplied.has(id),
@@ -557,7 +560,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     if (!engagement) return null;
     const counts = { engaged: 0, jobs: 0, tcs: 0, projects: 0, shortlisted: 0, placed: 0, workshops: 0, workshopsApplied: 0 };
     baseSortedMembers.forEach((member) => {
-      const flags = engagementFlags(member.id);
+      const flags = engagementFlags(member);
       Object.keys(counts).forEach((key) => { if (flags[key]) counts[key] += 1; });
     });
     return counts;
@@ -566,7 +569,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   const sortedMembers = useMemo(
     () =>
       engagementFilter && engagement
-        ? baseSortedMembers.filter((member) => engagementFlags(member.id)[engagementFilter])
+        ? baseSortedMembers.filter((member) => engagementFlags(member)[engagementFilter])
         : baseSortedMembers,
     [engagementFilter, engagement, engagementFlags, baseSortedMembers]
   );
