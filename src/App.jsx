@@ -107,7 +107,7 @@ const MEMBER_LIST_FIELDS = [
   "tcs_coordinator", "Tags", "graduation_course", "location", "retirement_date", "skillsUpdatedAt",
   "regional_partner_criteria", "is_regional_partner", "regional_partner_status",
   "regional_partner_marked_at", "regional_partner_auto_inactivated_at", "regional_partner_inactive_reason",
-  "phoneNumber", "phone", "createdAt", "taggedAt",
+  "phoneNumber", "phone", "createdAt", "taggedAt", "projects",
 ];
 
 // ------------------------------------------------------------------

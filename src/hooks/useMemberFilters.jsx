@@ -2,7 +2,7 @@
 // Shared search / Filters / Group By / Favorites state for the Members list and
 // Members location pages, so both screens filter members identically.
 import React, { useState, useMemo, useEffect, useTransition } from "react";
-import { collection, collectionGroup, db, getDocs, query, select } from "../firestoreClient";
+import { collectionGroup, db, getDocs, query, select } from "../firestoreClient";
 import DualRangeSlider from "../components/DualRangeSlider";
 import FilterAccordionList from "../components/FilterAccordionList";
 import useDebouncedValue from "./useDebouncedValue";
@@ -48,7 +48,6 @@ const parseDateBoundary = (value, endOfDay) => {
 // Module-level cache for the supporting fetches (see MemberListPage history):
 // same-session revisits reuse the last result instead of re-scanning.
 export const SUPPORTING_DATA_TTL_MS = 60_000;
-let projectLinksCache = null; // { timestamp, phoneToProjects, projectList }
 let ratedMembersCache = null; // { timestamp, ratedIds }
 
 // Group By fields offered in the Odoo-style toolbar — the same full field
@@ -153,8 +152,6 @@ export default function useMemberFilters(members) {
     () => new URLSearchParams(window.location.search).get("to") || ""
   );
   const [ageRange, setAgeRange] = useState([0, 100]);
-  const [availableProjects, setAvailableProjects] = useState([]);
-  const [memberProjectsByPhone, setMemberProjectsByPhone] = useState({});
   const [ratedMemberIds, setRatedMemberIds] = useState(() => new Set());
   // memberId -> average stars of their BO employee + referrer ratings (same as
   // the member popup's header rating; work ratings don't count).
@@ -205,76 +202,12 @@ export default function useMemberFilters(members) {
 
   const debouncedSearchTerm = useDebouncedValue(searchTerm, 180);
 
-  const normalizeProjectPhone = (value) => {
-    const digits = String(value || "").replace(/\D/g, "");
-    return digits.startsWith("91") ? digits.slice(2) : digits;
+  // Projects come from the member doc's own `projects` field (an array, copied from
+  // projectusersmaster by phone match). A comma string is accepted too.
+  const memberProjectList = (value) => {
+    const list = Array.isArray(value) ? value : String(value || "").split(",");
+    return Array.from(new Set(list.map((p) => String(p).trim()).filter(Boolean)));
   };
-
-  const splitProjects = (value) =>
-    String(value || "")
-      .split(",")
-      .map((part) => part.trim())
-      .filter(Boolean);
-
-  useEffect(() => {
-    const loadProjectLinks = async () => {
-      try {
-        if (projectLinksCache && Date.now() - projectLinksCache.timestamp < SUPPORTING_DATA_TTL_MS) {
-          setMemberProjectsByPhone(projectLinksCache.phoneToProjects);
-          setAvailableProjects(projectLinksCache.projectList);
-          return;
-        }
-
-        const snapshot = await getDocs(
-          query(
-            collection(db, "projectusersmaster"),
-            select(
-              "phone_number", "phone", "mobile", "contact_number", "mobile_number",
-              "projects", "Projects", "project", "Project"
-            )
-          )
-        );
-        const phoneToProjects = {};
-        const projectSet = new Set();
-
-        snapshot.docs.forEach((snapDoc) => {
-          const row = snapDoc.data() || {};
-          const phone = normalizeProjectPhone(
-            row.phone_number ||
-              row.phone ||
-              row.mobile ||
-              row.contact_number ||
-              row.mobile_number ||
-              ""
-          );
-          if (!phone) return;
-
-          const projects = splitProjects(row.projects || row.Projects || row.project || row.Project);
-          if (!projects.length) return;
-
-          if (!phoneToProjects[phone]) phoneToProjects[phone] = [];
-          projects.forEach((project) => {
-            phoneToProjects[phone].push(project);
-            projectSet.add(project);
-          });
-        });
-
-        Object.keys(phoneToProjects).forEach((phone) => {
-          phoneToProjects[phone] = Array.from(new Set(phoneToProjects[phone]));
-        });
-
-        const projectList = ["All", ...Array.from(projectSet).sort((a, b) => a.localeCompare(b))];
-        projectLinksCache = { timestamp: Date.now(), phoneToProjects, projectList };
-
-        setMemberProjectsByPhone(phoneToProjects);
-        setAvailableProjects(projectList);
-      } catch (error) {
-        console.error("Error loading project links:", error);
-      }
-    };
-
-    void loadProjectLinks();
-  }, []);
 
   useEffect(() => {
     const loadRatedMembers = async () => {
@@ -362,8 +295,7 @@ export default function useMemberFilters(members) {
       const skills = Array.isArray(member.skills) ? member.skills : parseMemberSkills(member);
       const experienceText = member.experience || member.total_experience || getMemberExperience(member);
       const experienceValue = parseFloat(experienceText);
-      const memberPhoneDigits = normalizeProjectPhone(phone);
-      const projectLabels = memberProjectsByPhone[memberPhoneDigits] || [];
+      const projectLabels = memberProjectList(member.projects);
       const projectLabelsLower = projectLabels.map((project) => String(project).toLowerCase());
       const registrationDate = parseMemberDate(member.registration_date);
 
@@ -405,7 +337,7 @@ export default function useMemberFilters(members) {
         __isTagged: skills.some((skill) => String(skill).trim()),
       };
     });
-  }, [members, memberProjectsByPhone, ratedMemberIds, memberRatings]);
+  }, [members, ratedMemberIds, memberRatings]);
   // Dynamic filter options — single pass over memberIndex (was 12 passes before)
   const filterOptions = useMemo(() => {
     const genderSet = new Set();
@@ -420,6 +352,7 @@ export default function useMemberFilters(members) {
     const statusSet = new Set();
     const skillsSet = new Set();
     const dataTagsSet = new Set();
+    const projectSet = new Set();
     const experiences = [];
 
     for (const member of memberIndex) {
@@ -437,6 +370,7 @@ export default function useMemberFilters(members) {
       if (member.education)    educationSet.add(String(member.education).trim());
       if (member.status)       statusSet.add(String(member.status).trim());
       for (const s of member.__skills) skillsSet.add(s);
+      for (const p of member.__projects) projectSet.add(p);
       if (Array.isArray(member.tags)) {
         for (const t of member.tags) {
           const trimmed = String(t).trim();
@@ -478,7 +412,7 @@ export default function useMemberFilters(members) {
       City:             toSorted(citySet),
       State:            toSorted(stateSet),
       Education:        toSorted(educationSet),
-      Project:          availableProjects.filter((p) => p !== "All"),
+      Project:          toSorted(projectSet),
       Requirement:      requirementData.labels,
       Status:           toSorted(statusSet),
       Tags:             Array.from(skillsSet).sort((a, b) => a.localeCompare(b)),
@@ -489,7 +423,7 @@ export default function useMemberFilters(members) {
       "Is Tagged?":     ["Yes", "No"],
       "Regional Partner": ["Active", "Inactive"],
     };
-  }, [memberIndex, availableProjects, requirementData]);
+  }, [memberIndex, requirementData]);
 
   const ageBounds = useMemo(() => {
     const ages = memberIndex.map((member) => member.age_years).filter((age) => Number.isFinite(age));
@@ -979,7 +913,7 @@ export default function useMemberFilters(members) {
     saveCurrentAsFavorite,
     clearFilters,
     requirementData,
-    availableProjects,
+    availableProjects: filterOptions.Project,
     ageBounds,
     sidebarFilters,
     retirementStatus,
