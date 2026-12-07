@@ -536,15 +536,17 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
 
   // member -> which engagement buckets it falls in.
   // TCS = applied to a TCS project in the app, or tagged "TCS" (e.g. from the TCS manpower sheet).
+  // Projects = applied to a project in the app, or tagged "Projects" (members whose
+  // `projects` field was filled from project sheets / projectusersmaster).
   const engagementFlags = useCallback(
     (member) => {
       const id = member.id;
       const tracker = trackerEngagement || null;
-      const taggedTcs = Array.isArray(member.tags) && member.tags.some((tag) => String(tag).trim().toLowerCase() === "tcs");
+      const hasTag = (name) => Array.isArray(member.tags) && member.tags.some((tag) => String(tag).trim().toLowerCase() === name);
       const flags = {
         jobs: engagement.jobs.has(id),
-        tcs: engagement.tcs.has(id) || taggedTcs,
-        projects: engagement.projects.has(id),
+        tcs: engagement.tcs.has(id) || hasTag("tcs"),
+        projects: engagement.projects.has(id) || hasTag("projects"),
         workshops: engagement.workshops.has(id),
         workshopsApplied: engagement.workshopsApplied.has(id),
         shortlisted: !!tracker?.shortlisted.has(id),
@@ -915,11 +917,19 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       const d = new Date(ms);
       return `${String(d.getDate()).padStart(2, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${d.getFullYear()}`;
     };
-    const applicationColumns = (memberId) => {
-      const byType = engagement?.applications.get(memberId);
+    const applicationColumns = (member) => {
+      const byType = engagement?.applications.get(member.id);
       const row = {};
       exportTypes.forEach((type) => {
-        const list = byType?.[type] || [];
+        let list = byType?.[type] || [];
+        if (type === "Project") {
+          // Projects from the member's `projects` field (no date) that the app list doesn't already have.
+          const known = new Set(list.map((item) => String(item.title).toLowerCase()));
+          const extra = (Array.isArray(member.projects) ? member.projects : [])
+            .filter((name) => name && !known.has(String(name).toLowerCase()))
+            .map((name) => ({ title: name, at: null }));
+          list = [...list, ...extra];
+        }
         row[`${APPLICATION_COLUMNS[type]} Applied`] = list.map((item) => item.title).join("; ");
         row[`${APPLICATION_COLUMNS[type]} Applied Date`] = list.map((item) => formatDate(item.at)).join("; ");
       });
@@ -941,7 +951,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       Experience: getMemberExperience(member) || "",
       Status: member.status || "",
       "Placement Status": member.isPlaced ? "Placed" : "Active",
-      ...applicationColumns(member.id),
+      ...applicationColumns(member),
     }));
 
     const XLSX = await import("xlsx");
