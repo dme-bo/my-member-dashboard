@@ -81,6 +81,9 @@
     },
     "api/community-jobs.js": {
       "maxDuration": 300
+    },
+    "api/candidate-status.js": {
+      "maxDuration": 60
     }
   }
 }

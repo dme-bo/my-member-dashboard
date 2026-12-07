@@ -15,7 +15,7 @@ import OdooSearchBar from "../components/OdooSearchBar";
 import OdooViewToolbar from "../components/OdooViewToolbar";
 import FilterAccordionList from "../components/FilterAccordionList";
 import FavoritesMenu from "../components/FavoritesMenu";
-import { fetchProjectApplicationRows } from "../utils/applicationSources";
+import { loadProjectUsersMaster, loadProjectApplicationRows } from "../utils/applicationCache";
 import { formatDateDDMMMYYYY } from "../utils/dateFormat";
 import SelectionActionMenu from "../components/SelectionActionMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
@@ -117,18 +117,14 @@ export default function ProjectsPage() {
     const fetchApplications = async () => {
       try {
         setLoading(true);
-        const q = query(collection(db, "projectusersmaster"), orderBy("created_time", "desc"));
-        const [querySnapshot, newFlow] = await Promise.all([
-          getDocs(q),
-          fetchProjectApplicationRows().catch((error) => {
+        // Both sources are cached (utils/applicationCache.js) and shared with the TCS page.
+        const [data, newFlow] = await Promise.all([
+          loadProjectUsersMaster(),
+          loadProjectApplicationRows().catch((error) => {
             console.error("Error fetching projectsmaster applications:", error);
             return { projectRows: [] };
           }),
         ]);
-        const data = querySnapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data()
-        }));
         setApplications([...data, ...newFlow.projectRows]);
       } catch (error) {
         console.error("Error fetching applications:", error);

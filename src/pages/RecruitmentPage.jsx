@@ -15,7 +15,7 @@ import OdooSearchBar from "../components/OdooSearchBar";
 import OdooViewToolbar from "../components/OdooViewToolbar";
 import FavoritesMenu from "../components/FavoritesMenu";
 import FilterAccordionList from "../components/FilterAccordionList";
-import { fetchJobApplicationRows } from "../utils/applicationSources";
+import { loadJobsUsersMaster, loadJobApplicationRows, loadCandidateStatusRecords } from "../utils/applicationCache";
 import { formatDateDDMMMYYYY } from "../utils/dateFormat";
 import SelectionActionMenu from "../components/SelectionActionMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
@@ -67,13 +67,7 @@ async function fetchExternalCandidateStatus() {
   const byCompositeKey = new Map();
   const byUserIdOnly = new Map();
   try {
-    const response = await fetch("/api/candidate-status");
-    if (!response.ok) {
-      console.error("candidate-status fetch failed:", response.status);
-      return { byCompositeKey, byUserIdOnly };
-    }
-    const data = await response.json();
-    const records = Array.isArray(data?.candidates) ? data.candidates : [];
+    const records = await loadCandidateStatusRecords();
     records.forEach((record) => {
       if (!record?.userId) return;
       if (record.jobId) {
@@ -235,23 +229,27 @@ export default function RecruitmentPage() {
   // applied through the member app to a jobsmaster posting. The latter are
   // additionally enriched with live screening/interview/offer status from the
   // external recruitment tracker, matched by userId.
+  // The tracker feed is slow (~40 s upstream), so the table is shown as soon as
+  // the Firestore rows are in and the tracker statuses are merged in when they
+  // arrive. All three sources are cached (utils/applicationCache.js).
   useEffect(() => {
+    let cancelled = false;
     const fetchCandidates = async () => {
       try {
         setLoading(true);
-        const q = query(collection(db, "jobsusersmaster"), orderBy("created_time", "desc"));
-        const [querySnapshot, newFlowRows, { byCompositeKey, byUserIdOnly }] = await Promise.all([
-          getDocs(q),
-          fetchJobApplicationRows().catch((error) => {
+        const [data, newFlowRows] = await Promise.all([
+          loadJobsUsersMaster(),
+          loadJobApplicationRows().catch((error) => {
             console.error("Error fetching jobsmaster applications:", error);
             return [];
           }),
-          fetchExternalCandidateStatus(),
         ]);
-        const data = querySnapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }));
+        if (cancelled) return;
+        setCandidates([...data, ...newFlowRows]);
+        setLoading(false);
+
+        const { byCompositeKey, byUserIdOnly } = await fetchExternalCandidateStatus();
+        if (cancelled || (byCompositeKey.size === 0 && byUserIdOnly.size === 0)) return;
         const enrichedNewFlowRows = newFlowRows.map((row) => {
           const externalStatus =
             byCompositeKey.get(`${row._uid}:${row._jobId}`) || byUserIdOnly.get(row._uid);
@@ -270,12 +268,15 @@ export default function RecruitmentPage() {
         setCandidates([...data, ...enrichedNewFlowRows]);
       } catch (error) {
         console.error("Error fetching candidates:", error);
-        alert("Failed to load candidates.");
+        if (!cancelled) alert("Failed to load candidates.");
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
     fetchCandidates();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Load interaction notes when "interaction" tab is selected

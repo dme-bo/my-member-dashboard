@@ -13,6 +13,7 @@
 // Only data linked by member id is counted (no phone matching of legacy forms).
 import { collection, collectionGroup, db, getDocs, query, select } from "../firestoreClient";
 import { loadRequirementApplicants } from "./requirementApplicants";
+import { loadCandidateStatusRecords } from "./applicationCache";
 
 // Recruitment tracker final statuses — keep in step with MemberDetailModal.
 export const SHORTLISTED_OR_LATER = new Set(["shortlisted", "selected", "ol received", "ol accepted", "ol not received", "joined", "not joined", "left"]);
@@ -140,12 +141,11 @@ async function fetchFirestoreEngagement() {
 }
 
 async function fetchTrackerEngagement() {
-  const response = await fetch("/api/candidate-status");
-  if (!response.ok) throw new Error(`candidate-status ${response.status}`);
-  const body = await response.json();
+  // Shared with the Recruitment page so the slow tracker feed is fetched once.
+  const records = await loadCandidateStatusRecords();
   const shortlisted = new Set();
   const placed = new Set();
-  (body?.candidates || []).forEach((record) => {
+  records.forEach((record) => {
     if (!record?.userId) return;
     const status = String(record.finalStatus || "").trim().toLowerCase();
     if (SHORTLISTED_OR_LATER.has(status)) shortlisted.add(record.userId);

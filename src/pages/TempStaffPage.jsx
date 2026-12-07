@@ -16,7 +16,7 @@ import OdooSearchBar from "../components/OdooSearchBar";
 import OdooViewToolbar from "../components/OdooViewToolbar";
 import FilterAccordionList from "../components/FilterAccordionList";
 import FavoritesMenu from "../components/FavoritesMenu";
-import { fetchProjectApplicationRows } from "../utils/applicationSources";
+import { loadProjectApplicationRows } from "../utils/applicationCache";
 import { formatDateDDMMMYYYY } from "../utils/dateFormat";
 import SelectionActionMenu from "../components/SelectionActionMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
@@ -175,7 +175,7 @@ export default function TempStaffPage() {
   // and merged into the Applications view below.
   useEffect(() => {
     let cancelled = false;
-    fetchProjectApplicationRows()
+    loadProjectApplicationRows()
       .then(({ tcsRows }) => {
         if (!cancelled) setNewFlowTcsApplications(tcsRows);
       })

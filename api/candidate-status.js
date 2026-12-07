@@ -31,6 +31,10 @@ export default async function handler(req, res) {
     const data = await response.json();
     const candidates = Array.isArray(data) ? data : data?.candidates || data?.data || [];
 
+    // The upstream feed takes ~40 s, so let Vercel's CDN serve a cached copy:
+    // fresh for 5 min, then served stale for up to 1 h while it refreshes in the
+    // background. Only the first request after a cold cache waits on upstream.
+    res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=3600");
     return res.status(200).json({ candidates });
   } catch (error) {
     console.error("candidate-status error:", error);
