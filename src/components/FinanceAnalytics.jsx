@@ -3,8 +3,10 @@
 // Finance view of the Dashboard, laid out like the Members List page: white
 // header band (title + count, Reset Filters, search with Filters / Group By /
 // Favorites), then a full-width table. Analytics over the `financemaster`
-// collection (one document per resource with a per-month TCS / ground payout map,
-// loaded by the Finance Upload page). Rows are matched to members by the last
+// collection: one document per person per requirement (TCS / Project /
+// Recruitment) with a per-month client / ground payout map, loaded by the
+// Finance Upload page. Client payout = what the client pays us; ground payout =
+// what we pay the person; margin = the difference. Rows are matched to members by the last
 // 10 digits of the mobile number, which unlocks the category filter and lets a
 // row open the member's profile.
 import { useEffect, useMemo, useState } from 'react';
@@ -33,12 +35,19 @@ const monthLabel = (key) => {
 };
 
 const GROUP_BY_OPTIONS = [
+  { key: 'Requirement', label: 'Requirement' },
+  { key: 'Type', label: 'Requirement Type' },
   { key: 'Zone', label: 'Zone' },
   { key: 'State', label: 'State' },
   { key: 'City', label: 'City' },
   { key: 'Category', label: 'Category' },
 ];
-const groupField = (row, key) => (key === 'Category' ? row.member?.category : row[key.toLowerCase()]);
+const groupField = (row, key) => {
+  if (key === 'Category') return row.member?.category;
+  if (key === 'Requirement') return row.sourceName;
+  if (key === 'Type') return row.sourceType;
+  return row[key.toLowerCase()];
+};
 
 const median = (sorted) => {
   if (!sorted.length) return 0;
@@ -83,7 +92,7 @@ function TableRow({ index, style, data }) {
         <div className="fin-group-label">
           {item.label} <span className="fin-group-count">({item.count.toLocaleString('en-IN')})</span>
         </div>
-        <div className="fin-group-total">{inr(item.ground)} ground · {inr(item.tcs)} TCS</div>
+        <div className="fin-group-total">{inr(item.client)} client · {inr(item.ground)} ground · {inr(item.client - item.ground)} margin</div>
       </div>
     );
   }
@@ -98,11 +107,12 @@ function TableRow({ index, style, data }) {
       title={row.member ? 'Open member profile' : 'Not matched to a member'}
     >
       <div className="fin-name" title={row.name}>{row.name}</div>
+      <div title={`${row.sourceName} (${row.sourceType})`}>{row.sourceName || '—'}</div>
       <div>{row.mobile || '—'}</div>
       <div title={place}>{place || '—'}</div>
       <div className="fin-muted" title={row.zone}>{row.zone || '—'}</div>
       <div className="fin-num">{row.days.toLocaleString('en-IN')}</div>
-      <div className="fin-num">{row.tcs.toLocaleString('en-IN')}</div>
+      <div className="fin-num">{row.client.toLocaleString('en-IN')}</div>
       <div className="fin-num fin-total">{row.ground.toLocaleString('en-IN')}</div>
       <div className={`fin-num${row.margin < 0 ? ' fin-neg' : ''}`}>{row.margin.toLocaleString('en-IN')}</div>
     </div>
@@ -117,6 +127,8 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
   const debouncedSearch = useDebouncedValue(search, 200);
   const [monthSel, setMonthSel] = useState([]); // empty = every month
   const [stateFilter, setStateFilter] = useState([]);
+  const [typeFilter, setTypeFilter] = useState([]);
+  const [sourceFilter, setSourceFilter] = useState([]);
   const [categoryFilter, setCategoryFilter] = useState([]);
   const [groupBy, setGroupBy] = useState(null);
   const [sort, setSort] = useState({ key: 'amount', dir: 'desc' });
@@ -138,6 +150,8 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
               state: String(data.state || ''),
               city: String(data.city || ''),
               zone: String(data.zone || ''),
+              sourceType: String(data.source_type || 'TCS'),
+              sourceName: String(data.source_name || 'TCS'),
               months: data.months || {},
             };
           })
@@ -152,13 +166,17 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
     };
   }, []);
 
-  const memberByPhone = useMemo(() => {
-    const map = new Map();
+  // Finance rows are matched to `users` by mobile (last 10 digits), else email.
+  const { memberByPhone, memberByEmail } = useMemo(() => {
+    const byPhone = new Map();
+    const byEmail = new Map();
     for (const member of memberRecords) {
       const key = LAST_10(member.phone_number || member.phone);
-      if (key.length === 10 && !map.has(key)) map.set(key, member);
+      if (key.length === 10 && !byPhone.has(key)) byPhone.set(key, member);
+      const email = String(member.email || '').trim().toLowerCase();
+      if (email && !byEmail.has(email)) byEmail.set(email, member);
     }
-    return map;
+    return { memberByPhone: byPhone, memberByEmail: byEmail };
   }, [memberRecords]);
 
   const months = useMemo(() => {
@@ -171,29 +189,50 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
   const selectedSet = useMemo(() => new Set(selectedMonths), [selectedMonths]);
 
   // Rows with the matched member and the amount for the selected months.
+  // When a member is matched, name / email / state / city come from `users`
+  // (the member's profile); the uploaded sheet's values are only the fallback.
   const rows = useMemo(
     () =>
-      (raw || []).map((row) => {
-        const key = LAST_10(row.mobile);
-        const member = key.length === 10 ? memberByPhone.get(key) || null : null;
-        let tcs = 0;
+      (raw || []).map((sheetRow) => {
+        const key = LAST_10(sheetRow.mobile);
+        const member =
+          (key.length === 10 ? memberByPhone.get(key) : null) ||
+          (sheetRow.email ? memberByEmail.get(sheetRow.email.toLowerCase()) : null) ||
+          null;
+        const fromMember = (field) => String(member?.[field] || '').trim();
+        const row = member
+          ? {
+              ...sheetRow,
+              name: fromMember('name') || sheetRow.name,
+              email: fromMember('email') || sheetRow.email,
+              state: fromMember('state') || sheetRow.state,
+              city: fromMember('city') || sheetRow.city,
+              mobile: sheetRow.mobile || LAST_10(member.phone_number || member.phone),
+            }
+          : sheetRow;
+        let client = 0;
         let ground = 0;
         let days = 0;
         for (const m of selectedMonths) {
           const b = row.months[m];
           if (!b) continue;
-          tcs += Number(b.tcs) || 0;
+          client += Number(b.client ?? b.tcs) || 0;
           ground += Number(b.ground) || 0;
           days += Number(b.days) || 0;
         }
-        return { ...row, member, tcs, ground, days, margin: tcs - ground, amount: ground };
+        return { ...row, member, client, ground, days, margin: client - ground, amount: ground };
       }),
-    [raw, memberByPhone, selectedMonths]
+    [raw, memberByPhone, memberByEmail, selectedMonths]
   );
 
   const stateOptions = useMemo(
     () => Array.from(new Set(rows.map((r) => r.state).filter(Boolean))).sort((a, b) => a.localeCompare(b)),
     [rows]
+  );
+  const typeOptions = useMemo(() => Array.from(new Set(rows.map((r) => r.sourceType).filter(Boolean))).sort(), [rows]);
+  const sourceOptions = useMemo(
+    () => Array.from(new Set(rows.filter((r) => !typeFilter.length || typeFilter.includes(r.sourceType)).map((r) => r.sourceName).filter(Boolean))).sort((a, b) => a.localeCompare(b)),
+    [rows, typeFilter]
   );
   const categoryOptions = useMemo(
     () => Array.from(new Set(rows.map((r) => r.member?.category).filter(Boolean))).sort((a, b) => a.localeCompare(b)),
@@ -206,6 +245,8 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
       if (term && !row.name.toLowerCase().includes(term) && !row.mobile.includes(term) && !row.city.toLowerCase().includes(term)) return false;
       if (row.days === 0) return false;
       if (stateFilter.length && !stateFilter.includes(row.state)) return false;
+      if (typeFilter.length && !typeFilter.includes(row.sourceType)) return false;
+      if (sourceFilter.length && !sourceFilter.includes(row.sourceName)) return false;
       if (categoryFilter.length && !categoryFilter.includes(row.member?.category)) return false;
       return true;
     });
@@ -214,23 +255,24 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
       let diff;
       if (sort.key === 'name') diff = a.name.localeCompare(b.name);
       else if (sort.key === 'mobile') diff = a.mobile.localeCompare(b.mobile);
+      else if (sort.key === 'sourceName') diff = a.sourceName.localeCompare(b.sourceName);
       else diff = (a[sort.key] || 0) - (b[sort.key] || 0);
       return diff * dir || a.name.localeCompare(b.name);
     });
     return list;
-  }, [rows, debouncedSearch, stateFilter, categoryFilter, sort]);
+  }, [rows, debouncedSearch, stateFilter, typeFilter, sourceFilter, categoryFilter, sort]);
 
   const stats = useMemo(() => {
     const paid = filtered.filter((r) => r.amount > 0);
     const total = paid.reduce((a, r) => a + r.amount, 0);
-    const tcs = filtered.reduce((a, r) => a + r.tcs, 0);
+    const client = filtered.reduce((a, r) => a + r.client, 0);
     const sortedAmounts = paid.map((r) => r.amount).sort((a, b) => a - b);
     const top = paid.reduce((best, r) => (!best || r.amount > best.amount ? r : best), null);
     const low = paid.reduce((best, r) => (!best || r.amount < best.amount ? r : best), null);
     return {
       total,
-      tcs,
-      margin: tcs - total,
+      client,
+      margin: client - total,
       resources: filtered.length,
       average: paid.length ? total / paid.length : 0,
       median: median(sortedAmounts),
@@ -244,7 +286,7 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
     () =>
       months.map((m) => ({
         month: m,
-        tcs: filtered.reduce((a, row) => a + (Number(row.months[m]?.tcs) || 0), 0),
+        client: filtered.reduce((a, row) => a + (Number(row.months[m]?.client ?? row.months[m]?.tcs) || 0), 0),
         ground: filtered.reduce((a, row) => a + (Number(row.months[m]?.ground) || 0), 0),
       })),
     [months, filtered]
@@ -264,7 +306,7 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
     Array.from(groups.entries())
       .sort((a, b) => a[0].localeCompare(b[0]))
       .forEach(([label, groupRows]) => {
-        flat.push({ __group: true, label, count: groupRows.length, ground: groupRows.reduce((a, r) => a + r.ground, 0), tcs: groupRows.reduce((a, r) => a + r.tcs, 0), id: `g:${label}` });
+        flat.push({ __group: true, label, count: groupRows.length, ground: groupRows.reduce((a, r) => a + r.ground, 0), client: groupRows.reduce((a, r) => a + r.client, 0), id: `g:${label}` });
         groupRows.forEach((row, i) => flat.push({ ...row, stripe: i % 2 === 0 }));
       });
     return flat;
@@ -274,6 +316,8 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
     setSearch('');
     setMonthSel([]);
     setStateFilter([]);
+    setTypeFilter([]);
+    setSourceFilter([]);
     setCategoryFilter([]);
     setGroupBy(null);
   };
@@ -282,7 +326,7 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
     setSort((prev) =>
       prev.key === key
         ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
-        : { key, dir: key === 'name' || key === 'mobile' ? 'asc' : 'desc' }
+        : { key, dir: key === 'name' || key === 'mobile' || key === 'sourceName' ? 'asc' : 'desc' }
     );
 
   // Filters dropdown: the same accordion the Members List uses.
@@ -299,6 +343,8 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
             setMonthSel(keys.length === months.length ? [] : keys);
           },
         },
+        { key: 'Type', label: 'Requirement Type', options: typeOptions, selected: typeFilter, onChange: setTypeFilter },
+        { key: 'Requirement', label: 'Requirement', options: sourceOptions, selected: sourceFilter, onChange: setSourceFilter },
         { key: 'State', label: 'State', options: stateOptions, selected: stateFilter, onChange: setStateFilter },
         { key: 'Category', label: 'Category', options: categoryOptions, selected: categoryFilter, onChange: setCategoryFilter },
       ]}
@@ -308,6 +354,8 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
   // Every active filter / group shows as a removable chip in the search bar.
   const filterChips = [
     ...monthSel.map((m) => ({ key: `m:${m}`, label: monthLabel(m), onRemove: () => setMonthSel((prev) => prev.filter((x) => x !== m)) })),
+    ...typeFilter.map((v) => ({ key: `t:${v}`, label: v, onRemove: () => setTypeFilter((prev) => prev.filter((x) => x !== v)) })),
+    ...sourceFilter.map((v) => ({ key: `r:${v}`, label: v, onRemove: () => setSourceFilter((prev) => prev.filter((x) => x !== v)) })),
     ...stateFilter.map((v) => ({ key: `s:${v}`, label: v, onRemove: () => setStateFilter((prev) => prev.filter((x) => x !== v)) })),
     ...categoryFilter.map((v) => ({ key: `c:${v}`, label: v, onRemove: () => setCategoryFilter((prev) => prev.filter((x) => x !== v)) })),
   ];
@@ -324,22 +372,24 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
     }
   };
   const saveFavorite = (name) =>
-    persistFavorites([...favorites, { id: Date.now().toString(36), name, search, monthSel, stateFilter, categoryFilter, groupBy }]);
+    persistFavorites([...favorites, { id: Date.now().toString(36), name, search, monthSel, stateFilter, typeFilter, sourceFilter, categoryFilter, groupBy }]);
   const applyFavorite = (fav) => {
     setSearch(fav.search || '');
     setMonthSel(fav.monthSel || []);
     setStateFilter(fav.stateFilter || []);
+    setTypeFilter(fav.typeFilter || []);
+    setSourceFilter(fav.sourceFilter || []);
     setCategoryFilter(fav.categoryFilter || []);
     setGroupBy(fav.groupBy || null);
   };
   const deleteFavorite = (id) => persistFavorites(favorites.filter((f) => f.id !== id));
 
   const exportCsv = () => {
-    const head = ['Resource Name', 'Mobile', 'Email', 'Zone', 'State', 'City', 'Days', 'TCS Payout', 'Ground Payout', 'Margin', ...months.map((m) => `${monthLabel(m)} Ground`)];
+    const head = ['Requirement', 'Requirement Type', 'Resource Name', 'Mobile', 'Email', 'Zone', 'State', 'City', 'Days', 'Client Payout', 'Ground Payout', 'Margin', ...months.map((m) => `${monthLabel(m)} Ground`)];
     const lines = [head.map(csvCell).join(',')];
     filtered.forEach((row) => {
       lines.push(
-        [row.name, row.mobile, row.email, row.zone, row.state, row.city, row.days, row.tcs, row.ground, row.margin,
+        [row.sourceName, row.sourceType, row.name, row.mobile, row.email, row.zone, row.state, row.city, row.days, row.client, row.ground, row.margin,
           ...months.map((m) => Number(row.months[m]?.ground) || 0)].map(csvCell).join(',')
       );
     });
@@ -352,7 +402,7 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
     URL.revokeObjectURL(url);
   };
 
-  const gridTemplate = `minmax(180px,1.6fr) 124px minmax(150px,1.2fr) 100px 64px 110px 110px 110px`;
+  const gridTemplate = `minmax(180px,1.6fr) minmax(110px,0.9fr) 124px minmax(150px,1.2fr) 100px 64px 120px 120px 110px`;
   const sortHead = (k, label, align) => (
     <button type="button" className={`fin-head-btn${align === 'right' ? ' right' : ''}`} onClick={() => setSortKey(k)}>
       {label}{sort.key === k ? (sort.dir === 'asc' ? ' ↑' : ' ↓') : ''}
@@ -388,7 +438,7 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
         .fin-chart-box { position: relative; height: 300px; }
 
         .fin-table-wrap { overflow-x: auto; background: #fff; border-top: 1px solid #dde1e7; }
-        .fin-table { min-width: 1100px; }
+        .fin-table { min-width: 1240px; }
         .fin-head, .fin-row { display: grid; align-items: center; padding: 0 12px; box-sizing: border-box; }
         .fin-head { height: 45px; background: #c2d45e; color: #243014; font-size: 13px; font-weight: 600; }
         .fin-head > div { padding: 0 10px; }
@@ -463,20 +513,20 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
         <div className="stats-grid">
           <div className="stat-card">
             <div className="card-icon blue"><FaRupeeSign size={28} /></div>
-            <div className="card-label">TCS Payout (We Receive)</div>
-            <div className="card-value">{inr(stats.tcs)}</div>
+            <div className="card-label">Client Payout (We Earn)</div>
+            <div className="card-value">{inr(stats.client)}</div>
           </div>
           <div className="stat-card">
             <div className="card-icon applied"><FaChartLine size={28} /></div>
-            <div className="card-label">Ground Payout (Resources Earn)</div>
+            <div className="card-label">Ground Payout (People Earn From Us)</div>
             <div className="card-value">{inr(stats.total)}</div>
             <div className="card-label fin-card-name">Avg {inr(stats.average)} per resource</div>
           </div>
           <div className="stat-card">
             <div className="card-icon quarter"><FaArrowDown size={28} /></div>
-            <div className="card-label">Margin (TCS − Ground)</div>
+            <div className="card-label">Our Margin (Client − Ground)</div>
             <div className="card-value">{inr(stats.margin)}</div>
-            <div className="card-label fin-card-name">{stats.tcs ? ((stats.margin / stats.tcs) * 100).toFixed(1) : '0.0'}% of TCS payout</div>
+            <div className="card-label fin-card-name">{stats.client ? ((stats.margin / stats.client) * 100).toFixed(1) : '0.0'}% of client payout</div>
           </div>
           <div className="stat-card">
             <div className="card-icon new"><FaTrophy size={28} /></div>
@@ -487,13 +537,13 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
         </div>
 
         <div className="fin-chart-card">
-          <h3>Month-wise TCS Payout vs Ground Payout</h3>
+          <h3>Month-wise Client Payout vs Ground Payout</h3>
           <div className="fin-chart-box">
             <Bar
               data={{
                 labels: monthly.map((m) => monthLabel(m.month)),
                 datasets: [
-                  { label: 'TCS Payout', data: monthly.map((m) => m.tcs), backgroundColor: monthly.map((m) => (selectedSet.has(m.month) ? '#1976d2' : '#bcd6f2')), borderRadius: 4 },
+                  { label: 'Client Payout', data: monthly.map((m) => m.client), backgroundColor: monthly.map((m) => (selectedSet.has(m.month) ? '#1976d2' : '#bcd6f2')), borderRadius: 4 },
                   { label: 'Ground Payout', data: monthly.map((m) => m.ground), backgroundColor: monthly.map((m) => (selectedSet.has(m.month) ? '#c2d45e' : '#e6eeb0')), borderRadius: 4 },
                 ],
               }}
@@ -507,11 +557,12 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
         <div className="fin-table">
           <div className="fin-head" style={{ gridTemplateColumns: gridTemplate }}>
             <div>{sortHead('name', 'Resource')}</div>
+            <div>{sortHead('sourceName', 'Requirement')}</div>
             <div>{sortHead('mobile', 'Mobile')}</div>
             <div>Location</div>
             <div>Zone</div>
             <div>{sortHead('days', 'Days')}</div>
-            <div>{sortHead('tcs', 'TCS Payout')}</div>
+            <div>{sortHead('client', 'Client Payout')}</div>
             <div>{sortHead('ground', 'Ground Payout')}</div>
             <div>{sortHead('margin', 'Margin')}</div>
           </div>
@@ -531,7 +582,7 @@ export default function FinanceAnalytics({ memberRecords = [], onMemberClick, vi
           )}
           <div className="fin-footer">
             <span>{stats.resources.toLocaleString('en-IN')} resources · click a row to open the member</span>
-            <span>TCS {inr(stats.tcs)} · Ground {inr(stats.total)} · Margin {inr(stats.margin)}</span>
+            <span>Client {inr(stats.client)} · Ground {inr(stats.total)} · Margin {inr(stats.margin)}</span>
           </div>
         </div>
       </div>

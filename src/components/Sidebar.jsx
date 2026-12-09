@@ -23,6 +23,7 @@ import {
   FaBriefcase,        // Recruitment
   FaTasks,            // Projects
 } from "react-icons/fa";
+import { LuIndianRupee } from "react-icons/lu";
 
 // Escalations is hidden from the menu for now; the /interactions route still works.
 const SHOW_ESCALATIONS = false;
@@ -44,6 +45,7 @@ function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }) {
   const isConfigurationActive = location.pathname === "/configuration";
   const isScoringActive = location.pathname === "/scoring";
   const isTagUploadActive = location.pathname === "/tag-upload";
+  const isFinanceUploadActive = location.pathname === "/finance-upload";
 
   // Determine if "Member Applications" parent should look active
   const isApplicationsActive =
@@ -166,6 +168,11 @@ function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }) {
         <NavLink to="/scoring" className={`menu-item ${isScoringActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
           <LuChartNoAxesColumn className="menu-icon" />
           <span>Scoring</span>
+        </NavLink>
+
+        <NavLink to="/finance-upload" className={`menu-item ${isFinanceUploadActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
+          <LuIndianRupee className="menu-icon" />
+          <span>Finance Upload</span>
         </NavLink>
 
         <NavLink to="/configuration" className={`menu-item ${isConfigurationActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
