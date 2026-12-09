@@ -100,6 +100,13 @@ const OFFICER_COLUMNS = [
   { key: "officer_phone", label: "Officer Phone" },
   { key: "officer_email", label: "Officer Email" },
 ];
+// Record Office contact details (Regimental Centres only). Phones are free text:
+// some entries hold two numbers ("8275623211 / 0241-2323201") or landlines.
+const RECORD_OFFICE_COLUMNS = [
+  { key: "esm_helpline", label: "ESM Helpline" },
+  { key: "cro_phone", label: "CRO / Col Records Phone" },
+  { key: "record_office_email", label: "Record Office Email" },
+];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // Digits with optional leading +, spaces or dashes; 7–15 digits in total.
 const isValidPhone = (v) => /^\+?[\d\s-]+$/.test(v) && (v.match(/\d/g) || []).length >= 7 && (v.match(/\d/g) || []).length <= 15;
@@ -117,6 +124,7 @@ const CATEGORIES = [
       { key: "city", label: "City" },
       { key: "state", label: "State" },
       ...OFFICER_COLUMNS,
+      ...RECORD_OFFICE_COLUMNS,
       // { key: "regiment", label: "Regiment" },
       // Records also store lat / lng (for maps); intentionally not shown.
     ],
@@ -426,6 +434,11 @@ export default function RegimentalCenterPage({ memberRecords = [], membersLoadin
       setFormError("Please enter a valid officer phone number (7–15 digits).");
       return;
     }
+    const recordEmail = String(form.record_office_email || "").trim();
+    if (recordEmail && recordEmail !== "-" && !EMAIL_RE.test(recordEmail)) {
+      setFormError("Please enter a valid record office email.");
+      return;
+    }
 
     setFormError("");
     setSaving(true);
@@ -723,7 +736,8 @@ export default function RegimentalCenterPage({ memberRecords = [], membersLoadin
         }
         .regimental-table td:nth-child(2) { font-weight: 500; color: #111827; }
         .regimental-table .regimental-num { text-align: left; }
-        .regimental-table .regimental-cb-col { width: 36px; padding: 0; text-align: center; }
+        /* Left padding keeps the checkboxes off the sidebar edge. */
+        .regimental-table .regimental-cb-col { width: 56px; padding: 0 0 0 20px; text-align: center; box-sizing: border-box; }
         .regimental-table tbody tr { cursor: pointer; background: #fff; }
         .regimental-table tbody tr:nth-child(odd) { background: #f8fafc; }
         .regimental-table tbody tr.is-selected { background: #f1f6d6; }
@@ -1161,6 +1175,25 @@ export default function RegimentalCenterPage({ memberRecords = [], membersLoadin
                     <input id="rc-officer-email" type="email" value={form.officer_email || ""} onChange={(e) => updateForm("officer_email", e.target.value)} placeholder="name@example.com" autoComplete="off" />
                   </div>
                 </div>
+
+                {activeCategory.key === "regimental" && (
+                  <>
+                    <div className="regimental-field-row">
+                      <div className="regimental-field">
+                        <label htmlFor="rc-esm-helpline">ESM Helpline</label>
+                        <input id="rc-esm-helpline" type="text" inputMode="tel" value={form.esm_helpline || ""} onChange={(e) => updateForm("esm_helpline", e.target.value)} placeholder="e.g. 1800 123 4567" autoComplete="off" />
+                      </div>
+                      <div className="regimental-field">
+                        <label htmlFor="rc-cro-phone">CRO / Col Records Phone</label>
+                        <input id="rc-cro-phone" type="text" inputMode="tel" value={form.cro_phone || ""} onChange={(e) => updateForm("cro_phone", e.target.value)} placeholder="e.g. 98765 43210" autoComplete="off" />
+                      </div>
+                    </div>
+                    <div className="regimental-field">
+                      <label htmlFor="rc-record-email">Record Office Email</label>
+                      <input id="rc-record-email" type="email" value={form.record_office_email || ""} onChange={(e) => updateForm("record_office_email", e.target.value)} placeholder="records@example.gov.in" autoComplete="off" />
+                    </div>
+                  </>
+                )}
 
                 {formError && <div className="regimental-error">{formError}</div>}
 
