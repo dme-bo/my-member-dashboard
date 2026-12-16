@@ -23,7 +23,7 @@ const DEFAULT_RECIPIENT = "management@briskolive.com,operations.head@briskolive.
 // const DEFAULT_RECIPIENT = "dme@briskolive.com";
 
 const formatDate = (date) =>
-  date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "Asia/Kolkata" });
 
 export default async function handler(req, res) {
   // Vercel Cron sends GET; allow POST too for manual/local testing.

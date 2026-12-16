@@ -13,6 +13,10 @@
       "destination": "/api/send-daily-report?period=weekly"
     },
     {
+      "source": "/api/clients-joined",
+      "destination": "/api/hr-employees?action=clients-joined"
+    },
+    {
       "source": "/(.*)",
       "destination": "/index.html"
     }

@@ -17,7 +17,7 @@ import LocationAutocompleteInput from "../components/LocationAutocompleteInput";
 import OdooSearchBar from "../components/OdooSearchBar";
 import OdooViewToolbar from "../components/OdooViewToolbar";
 import FavoritesMenu from "../components/FavoritesMenu";
-import { formatDateText } from "../utils/dateFormat";
+import { formatDateText, toValidDate } from "../utils/dateFormat";
 import SelectionActionMenu from "../components/SelectionActionMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
 import SortArrow from "../components/SortArrow";
@@ -122,11 +122,14 @@ export default function CommunityJobsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [searchTerm, setSearchTerm] = useState("");
-  // Deep-link support (e.g. from the daily report email): ?postedOn=YYYY-MM-DD
-  // filters the list down to jobs posted on that exact date.
-  const [postedOnFilter, setPostedOnFilter] = useState(
-    () => new URLSearchParams(window.location.search).get("postedOn") || ""
-  );
+  // Deep-link support (daily/weekly report email): ?postedOn=YYYY-MM-DD for one day,
+  // or ?postedFrom=YYYY-MM-DD&postedTo=YYYY-MM-DD for a range (drafts left out, as
+  // in the report count).
+  const [postedRange, setPostedRange] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const from = params.get("postedFrom") || params.get("postedOn");
+    return from ? { from, to: params.get("postedTo") || from } : null;
+  });
   const [filters, setFilters] = useState({ orgType: [], status: [] });
   const [groupBy, setGroupBy] = useState(null);
   const { collapsedGroups, toggleGroupCollapsed } = useCollapsedGroups(groupBy);
@@ -174,7 +177,7 @@ export default function CommunityJobsPage() {
     setSearchTerm("");
     setFilters({ orgType: [], status: [] });
     setGroupBy(null);
-    setPostedOnFilter("");
+    setPostedRange(null);
   };
 
   const toggleFilter = (key, value) => {
@@ -228,14 +231,14 @@ export default function CommunityJobsPage() {
   const filteredJobs = useMemo(() => {
     let list = jobs;
 
-    if (postedOnFilter) {
-      const target = parsePostedOn(postedOnFilter.length === 10 ? formatPostedOn(new Date(`${postedOnFilter}T00:00:00`)) : postedOnFilter);
-      if (target) {
-        list = list.filter((job) => {
-          const posted = parsePostedOn(job.job_postedon);
-          return posted && posted.getTime() === target.getTime();
-        });
-      }
+    if (postedRange) {
+      const start = new Date(`${postedRange.from}T00:00:00`).getTime();
+      const end = new Date(`${postedRange.to}T23:59:59.999`).getTime();
+      list = list.filter((job) => {
+        if (job.job_isdraft) return false;
+        const posted = (parsePostedOn(job.job_postedon) || toValidDate(job.job_postedon))?.getTime();
+        return Number.isFinite(posted) && posted >= start && posted <= end;
+      });
     }
 
     const term = searchTerm.trim().toLowerCase();
@@ -255,7 +258,7 @@ export default function CommunityJobsPage() {
     }
 
     return sortRows(list, sort, JOB_SORT_ACCESSORS);
-  }, [jobs, searchTerm, postedOnFilter, filters, sort]);
+  }, [jobs, searchTerm, postedRange, filters, sort]);
 
   const totalPages = Math.max(1, Math.ceil(filteredJobs.length / pageSize));
   const safePageIndex = Math.min(pageIndex, totalPages - 1);
@@ -753,12 +756,14 @@ export default function CommunityJobsPage() {
         </div>
       </div>
 
-      {postedOnFilter && (
+      {postedRange && (
         <div className="cj-notice">
-          Showing jobs posted on {formatDateText(postedOnFilter)}
+          Showing jobs posted {postedRange.from === postedRange.to
+            ? `on ${formatDateText(postedRange.from)}`
+            : `from ${formatDateText(postedRange.from)} to ${formatDateText(postedRange.to)}`}
           <button
             type="button"
-            onClick={() => setPostedOnFilter("")}
+            onClick={() => setPostedRange(null)}
             style={{ background: "none", border: "none", color: "#4a5a12", textDecoration: "underline", cursor: "pointer", fontWeight: "600", fontSize: "13px" }}
           >
             Clear

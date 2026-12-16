@@ -139,6 +139,13 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
 
   const [statusFilters, setStatusFilters] = useState([]);
   const [topicSearch, setTopicSearch] = useState("");
+  // Report deep link (Workshop Posted): ?postedFrom=YYYY-MM-DD&postedTo=YYYY-MM-DD shows
+  // only workshops whose workshop_postedon falls in that range.
+  const [postedRange, setPostedRange] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const from = params.get("postedFrom");
+    return from ? { from, to: params.get("postedTo") || from } : null;
+  });
   const [sessionsGroupBy, setSessionsGroupBy] = useState(null);
   const { collapsedGroups, toggleGroupCollapsed } = useCollapsedGroups(sessionsGroupBy);
   const [viewMode, setViewMode] = useState("list");
@@ -294,16 +301,25 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
 
   const filteredSessions = useMemo(() => {
     const term = topicSearch.trim().toLowerCase();
+    const postedStart = postedRange ? new Date(`${postedRange.from}T00:00:00`).getTime() : null;
+    const postedEnd = postedRange ? new Date(`${postedRange.to}T23:59:59.999`).getTime() : null;
+    const workshopById = new Map(workshops.map((workshop) => [workshop.id, workshop]));
     return entries.filter((session) => {
+      if (postedRange) {
+        const workshop = session.__workshop || workshopById.get(session.workshopId);
+        const posted = toValidDate(workshop?.workshop_postedon)?.getTime();
+        if (!Number.isFinite(posted) || posted < postedStart || posted > postedEnd) return false;
+      }
       if (statusFilters.length && !statusFilters.includes(getSessionStatus(session))) return false;
       if (term && !String(session.topic || "").toLowerCase().includes(term)) return false;
       return true;
     });
-  }, [entries, statusFilters, topicSearch]);
+  }, [entries, statusFilters, topicSearch, postedRange, workshops]);
 
-  const hasActiveFilters = statusFilters.length > 0 || topicSearch.trim() !== "";
+  const hasActiveFilters = statusFilters.length > 0 || topicSearch.trim() !== "" || Boolean(postedRange);
   const clearFilters = () => {
     setStatusFilters([]);
+    setPostedRange(null);
     setTopicSearch("");
     setSessionsGroupBy(null);
     setCurrentPage(1);
@@ -2056,6 +2072,11 @@ Please don't miss it — we look forward to your participation!`;
                 }}
                 placeholder="Search by topic..."
                 chips={[
+                  ...(postedRange ? [{
+                    key: "posted",
+                    label: `Posted: ${postedRange.from === postedRange.to ? formatDateDDMMMYYYY(postedRange.from) : `${formatDateDDMMMYYYY(postedRange.from)} – ${formatDateDDMMMYYYY(postedRange.to)}`}`,
+                    onRemove: () => { setPostedRange(null); setCurrentPage(1); },
+                  }] : []),
                   ...statusFilters.map((v) => ({ key: `status-${v}`, label: v, onRemove: () => toggleStatusFilter(v) })),
                   ...(sessionsGroupBy ? [{ key: "groupBy", label: `Group: ${groupByLabel(SESSIONS_GROUP_BY_OPTIONS, sessionsGroupBy)}`, onRemove: () => setSessionsGroupBy(null) }] : []),
                 ]}

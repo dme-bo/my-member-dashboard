@@ -278,6 +278,45 @@ function sendFollowupRemindersDevApi() {
   }
 }
 
+function clientsJoinedDevApi() {
+  return {
+    name: 'clients-joined-dev-api',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        if (req.url !== '/api/clients-joined') {
+          return next()
+        }
+
+        try {
+          const env = loadEnv(server.config.mode, process.cwd(), '')
+          Object.assign(process.env, env)
+
+          const { default: handler } = await import('./api/_lib/handlers/clients-joined.js')
+          const shimRes = {
+            statusCode: 200,
+            setHeader: (...args) => res.setHeader(...args),
+            status(code) {
+              this.statusCode = code
+              return this
+            },
+            json(payload) {
+              res.statusCode = this.statusCode
+              res.setHeader('Content-Type', 'application/json')
+              res.end(JSON.stringify(payload))
+            },
+          }
+          await handler(req, shimRes)
+        } catch (error) {
+          console.error('clients-joined (dev) error:', error)
+          res.statusCode = 500
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ error: 'Failed to fetch clients joined.' }))
+        }
+      })
+    },
+  }
+}
+
 function sendAllocationSummaryDevApi() {
   return {
     name: 'send-allocation-summary-dev-api',
@@ -403,6 +442,7 @@ export default defineConfig({
     sendFollowupRemindersDevApi(),
     sendAllocationSummaryDevApi(),
     parseCommunityJobPhotosDevApi(),
+    clientsJoinedDevApi(),
   ],
   // Always one copy of React, even if a dependency resolves its own.
   resolve: {

@@ -204,6 +204,11 @@ function CityFilterSelect({ options, value, onChange, total, label = "City", sea
   );
 }
 
+const formatAllocationRange = ({ from, to }) => {
+  const fmt = (iso) => new Date(`${iso}T00:00:00`).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  return from === to ? `on ${fmt(from)}` : `${fmt(from)} – ${fmt(to)}`;
+};
+
 export default function RequirementsPage({ memberRecords: propMembers = [], membersLoading: propLoading = false }) {
   const [requirementsData, setRequirementsData] = useState([]);
   const [members, setMembers] = useState([]);
@@ -211,6 +216,13 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   const [selectedReq, setSelectedReq] = useState(null);
   const [allocationTitleFilter, setAllocationTitleFilter] = useState("");
   const [allocationCompanyFilter, setAllocationCompanyFilter] = useState("");
+  // Report deep link (CV Recommended): ?allocatedFrom=YYYY-MM-DD&allocatedTo=YYYY-MM-DD
+  // opens the All Allocated Members popup showing only allocations made in that range.
+  const [allocationDateRange, setAllocationDateRange] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const from = params.get("allocatedFrom");
+    return from ? { from, to: params.get("allocatedTo") || from } : null;
+  });
   const [allAllocations, setAllAllocations] = useState([]);
   const [allocatedCounts, setAllocatedCounts] = useState({});
   // Deep-link support (e.g. from the daily report email): ?filter=Recruitment,
@@ -233,7 +245,9 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   const [statsModalType, setStatsModalType] = useState("");
   const [showMemberDetailModal, setShowMemberDetailModal] = useState(false);
   const [showAllocatedMembersModal, setShowAllocatedMembersModal] = useState(false);
-  const [showAllAllocationsModal, setShowAllAllocationsModal] = useState(false);
+  const [showAllAllocationsModal, setShowAllAllocationsModal] = useState(
+    () => new URLSearchParams(window.location.search).has("allocatedFrom")
+  );
   const [showDeleteConfirmModal, setShowDeleteConfirmModal] = useState(false);
   const [allocationToDelete, setAllocationToDelete] = useState(null);
 
@@ -597,6 +611,14 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
      and the Excel export button so both reflect the same title/company filters. */
   const filteredAllAllocations = useMemo(() => {
     let filtered = allAllocations;
+    if (allocationDateRange) {
+      const start = new Date(`${allocationDateRange.from}T00:00:00`).getTime();
+      const end = new Date(`${allocationDateRange.to}T23:59:59.999`).getTime();
+      filtered = filtered.filter((a) => {
+        const at = a.allocatedAt?.toDate ? a.allocatedAt.toDate().getTime() : new Date(a.allocatedAt).getTime();
+        return Number.isFinite(at) && at >= start && at <= end;
+      });
+    }
     if (allocationTitleFilter) {
       const term = allocationTitleFilter.toLowerCase();
       filtered = filtered.filter((a) => {
@@ -612,7 +634,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
       });
     }
     return filtered;
-  }, [allAllocations, requirementsData, allocationTitleFilter, allocationCompanyFilter]);
+  }, [allAllocations, requirementsData, allocationTitleFilter, allocationCompanyFilter, allocationDateRange]);
 
   /* Member record shown for each allocation row (falls back to the name/phone
      saved on the allocation). Shared by the rows and the member-detail pager. */
@@ -2525,7 +2547,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
             justifyContent: "center",
             zIndex: 1100,
           }}
-          onClick={() => setShowAllAllocationsModal(false)}
+          onClick={() => { setShowAllAllocationsModal(false); setAllocationDateRange(null); }}
         >
           <div
             style={{
@@ -2543,14 +2565,16 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "16px", marginBottom: "24px" }}>
               <h2 style={{ fontSize: "28px", margin: 0, color: "#1f2937" }}>
-                All Allocated Members ({stats.totalAllocated})
+                {allocationDateRange
+                  ? `Allocated ${formatAllocationRange(allocationDateRange)} (${filteredAllAllocations.length})`
+                  : `All Allocated Members (${stats.totalAllocated})`}
               </h2>
               {filteredAllAllocations.length > 0 && (
                 <button
                   onClick={() =>
                     exportAllocatedMembersToXLSX(
                       filteredAllAllocations,
-                      allocationTitleFilter || allocationCompanyFilter ? "filtered" : "all"
+                      allocationTitleFilter || allocationCompanyFilter || allocationDateRange ? "filtered" : "all"
                     )
                   }
                   title="Export full details of all allocated members to Excel"
@@ -2609,11 +2633,12 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                   }}
                 />
               </div>
-              {(allocationTitleFilter || allocationCompanyFilter) && (
+              {(allocationTitleFilter || allocationCompanyFilter || allocationDateRange) && (
                 <button
                   onClick={() => {
                     setAllocationTitleFilter("");
                     setAllocationCompanyFilter("");
+                    setAllocationDateRange(null);
                   }}
                   style={{
                     padding: "16px 32px",
@@ -2729,7 +2754,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
 
             <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "40px" }}>
               <button
-                onClick={() => setShowAllAllocationsModal(false)}
+                onClick={() => { setShowAllAllocationsModal(false); setAllocationDateRange(null); }}
                 style={{
                   padding: "12px 24px",
                   backgroundColor: "#e5e7eb",

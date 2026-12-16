@@ -34,6 +34,13 @@ function parseLooseDate(value) {
   const text = String(value).trim();
   if (!text) return null;
 
+  // A full ISO timestamp ("2026-12-16T09:32:09.463Z") is a real instant: keep its
+  // time so it lands on the right IST day.
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(text)) {
+    const parsed = new Date(text);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+
   const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (iso) {
     const parsed = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
@@ -59,26 +66,27 @@ function parseLooseDate(value) {
   return Number.isNaN(fallback.getTime()) ? null : fallback;
 }
 
-function isSameLocalDay(a, b) {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
-}
-
 function isWithinRange(date, start, end) {
   return date >= start && date < end;
 }
 
-async function countNewMembersToday(db, today) {
-  const snapshot = await db.collection("users").select(...ENTRY_DATE_FIELDS).get();
-  let count = 0;
-  snapshot.forEach((doc) => {
-    const date = parseLooseDate(firstPresentValue(doc.data(), ENTRY_DATE_FIELDS));
-    if (date && isSameLocalDay(date, today)) count += 1;
-  });
-  return count;
+// The team works in IST, but Vercel functions run in UTC — so "today" is the IST
+// calendar day, computed explicitly instead of from the server clock's timezone.
+// The dashboard pages the report links to filter by the same IST days.
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+function istDayStart(now = new Date()) {
+  const shifted = new Date(now.getTime() + IST_OFFSET_MS);
+  return new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - IST_OFFSET_MS);
+}
+
+function addDays(date, days) {
+  return new Date(date.getTime() + days * 24 * 60 * 60 * 1000);
+}
+
+// YYYY-MM-DD of the IST day an IST-midnight Date starts.
+function istIso(date) {
+  return new Date(date.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
 async function countNewMembersInRange(db, start, end) {
@@ -94,18 +102,6 @@ async function countNewMembersInRange(db, start, end) {
 // `communityjobs` is a small, separately-managed collection distinct from
 // `jobsmaster` (the structured client requirements pipeline) — it's the
 // literal match for the "Community job posted?" checklist item.
-async function countCommunityJobsPostedToday(db, today) {
-  const snapshot = await db.collection("communityjobs").select("job_postedon", "job_isdraft").get();
-  let count = 0;
-  snapshot.forEach((doc) => {
-    const data = doc.data();
-    if (data.job_isdraft) return;
-    const posted = parseLooseDate(data.job_postedon);
-    if (posted && isSameLocalDay(posted, today)) count += 1;
-  });
-  return count;
-}
-
 async function countCommunityJobsPostedInRange(db, start, end) {
   const snapshot = await db.collection("communityjobs").select("job_postedon", "job_isdraft").get();
   let count = 0;
@@ -120,18 +116,6 @@ async function countCommunityJobsPostedInRange(db, start, end) {
 
 // `workshop_postedon` is stored in mixed formats (ISO datetime, "DD-MMM-YYYY")
 // depending on when the workshop was created — same loose-parse as jobs.
-async function countWorkshopsPostedToday(db, today) {
-  const snapshot = await db.collection("workshopsmaster").select("workshop_postedon", "workshop_isdraft").get();
-  let count = 0;
-  snapshot.forEach((doc) => {
-    const data = doc.data();
-    if (data.workshop_isdraft) return;
-    const posted = parseLooseDate(data.workshop_postedon);
-    if (posted && isSameLocalDay(posted, today)) count += 1;
-  });
-  return count;
-}
-
 async function countWorkshopsPostedInRange(db, start, end) {
   const snapshot = await db.collection("workshopsmaster").select("workshop_postedon", "workshop_isdraft").get();
   let count = 0;
@@ -194,8 +178,10 @@ async function countMembersInteractedToday(db, today, tomorrow) {
   snapshot.forEach((doc) => {
     const createdAt = parseLooseDate(doc.data().createdAt);
     if (!createdAt || createdAt < today || createdAt >= tomorrow) return;
-    const userId = doc.ref.parent.parent?.id;
-    if (userId) memberIds.add(userId);
+    const owner = doc.ref.parent.parent;
+    // Only interactions logged on a member (users/{id}/interactions) — the same
+    // set the Members List link shows.
+    if (owner && owner.parent?.id === "users") memberIds.add(owner.id);
   });
   return memberIds.size;
 }
@@ -237,10 +223,8 @@ function countNewActivePartnersInRange(partners, start, end) {
 // table, a "today" table of daily activity, and a status table for open
 // jobs/projects/TCS requirements.
 export async function buildDailyReport(db) {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const tomorrow = new Date(today);
-  tomorrow.setDate(tomorrow.getDate() + 1);
+  const today = istDayStart();
+  const tomorrow = addDays(today, 1);
 
   const [
     totalMembers,
@@ -258,12 +242,12 @@ export async function buildDailyReport(db) {
     tcsRequirements,
   ] = await Promise.all([
     safe(countOf(db.collection("users")), "Total Members"),
-    safe(countNewMembersToday(db, today), "New Members Added Today"),
+    safe(countNewMembersInRange(db, today, tomorrow), "New Members Added Today"),
     safe(fetchRegionalPartners(db), "Regional Partners", []),
     safe(countMembersTaggedToday(db, today, tomorrow), "Members Tagged Today"),
     safe(countMembersInteractedToday(db, today, tomorrow), "Members Interacted Today"),
-    safe(countWorkshopsPostedToday(db, today), "Workshops Posted Today"),
-    safe(countCommunityJobsPostedToday(db, today), "Community Jobs Posted Today"),
+    safe(countWorkshopsPostedInRange(db, today, tomorrow), "Workshops Posted Today"),
+    safe(countCommunityJobsPostedInRange(db, today, tomorrow), "Community Jobs Posted Today"),
     safe(
       countOf(db.collection("allocations").where("allocatedAt", ">=", today).where("allocatedAt", "<", tomorrow)),
       "CV Recommended Today"
@@ -285,26 +269,21 @@ export async function buildDailyReport(db) {
 
   const link = (linkPath) => ({ linkPath, label: "View" });
 
-  // Deep links: only wired to an actual filter where the target page already
-  // has one (MemberListPage's date range / "Is Tagged?" filter, and our own
-  // Community Jobs page's postedOn filter). The other pages this report
-  // links to (Escalations, Training, Requirements, TCS/Projects/Recruitment)
-  // have no date-based filtering to link into yet, so those still land on
-  // the general page rather than a pre-filtered view.
-  const y = today.getFullYear();
-  const m = String(today.getMonth() + 1).padStart(2, "0");
-  const d = String(today.getDate()).padStart(2, "0");
-  const todayIso = `${y}-${m}-${d}`;
+  // Deep links open the page already filtered to the same IST day the count
+  // covers: Members List (?taggedFrom / ?interactedFrom / ?from), Workshops
+  // (?postedFrom), Community Jobs (?postedFrom) and Requirements (?allocatedFrom
+  // opens the All Allocated Members popup for that range).
+  const todayIso = istIso(today);
 
   const todaysReport = {
     headers: ["Metric", "Count", "Link"],
     rows: [
       ["New Members Added", newMembersToday, link(`/memberlist?from=${todayIso}&to=${todayIso}`)],
-      ["Members Tagged", membersTaggedToday, link("/memberlist?tagged=yes")],
-      ["Members Interacted", membersInteractedToday, link("/interactions")],
-      ["Workshop Posted", workshopsPostedToday, link("/training")],
-      ["Community Job Posted", communityJobsPostedToday, link(`/community-jobs?postedOn=${todayIso}`)],
-      ["CV Recommended", cvRecommendedToday, link("/requirements")],
+      ["Members Tagged", membersTaggedToday, link(`/memberlist?taggedFrom=${todayIso}&taggedTo=${todayIso}`)],
+      ["Members Interacted", membersInteractedToday, link(`/memberlist?interactedFrom=${todayIso}&interactedTo=${todayIso}`)],
+      ["Workshop Posted", workshopsPostedToday, link(`/training?postedFrom=${todayIso}&postedTo=${todayIso}`)],
+      ["Community Job Posted", communityJobsPostedToday, link(`/community-jobs?postedFrom=${todayIso}&postedTo=${todayIso}`)],
+      ["CV Recommended", cvRecommendedToday, link(`/requirements?allocatedFrom=${todayIso}&allocatedTo=${todayIso}`)],
     ],
   };
 
@@ -336,12 +315,9 @@ export async function buildDailyReport(db) {
 // already take a start/end pair, so only the single-day counters needed a
 // range-based counterpart (added above as `*InRange`).
 export async function buildWeeklyReport(db) {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const tomorrow = new Date(today);
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  const weekStart = new Date(today);
-  weekStart.setDate(weekStart.getDate() - 6);
+  const today = istDayStart();
+  const tomorrow = addDays(today, 1);
+  const weekStart = addDays(today, -6);
 
   const [
     totalMembers,
@@ -386,24 +362,19 @@ export async function buildWeeklyReport(db) {
 
   const link = (linkPath) => ({ linkPath, label: "View" });
 
-  const isoOf = (date) => {
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, "0");
-    const d = String(date.getDate()).padStart(2, "0");
-    return `${y}-${m}-${d}`;
-  };
-  const weekStartIso = isoOf(weekStart);
-  const todayIso = isoOf(today);
+  const weekStartIso = istIso(weekStart);
+  const todayIso = istIso(today);
+  const range = (fromKey, toKey) => `${fromKey}=${weekStartIso}&${toKey}=${todayIso}`;
 
   const weeksReport = {
     headers: ["Metric", "Count", "Link"],
     rows: [
       ["New Members Added", newMembersThisWeek, link(`/memberlist?from=${weekStartIso}&to=${todayIso}`)],
-      ["Members Tagged", membersTaggedThisWeek, link("/memberlist?tagged=yes")],
-      ["Members Interacted", membersInteractedThisWeek, link("/interactions")],
-      ["Workshops Posted", workshopsPostedThisWeek, link("/training")],
-      ["Community Jobs Posted", communityJobsPostedThisWeek, link(`/community-jobs?postedOn=${todayIso}`)],
-      ["CV Recommended", cvRecommendedThisWeek, link("/requirements")],
+      ["Members Tagged", membersTaggedThisWeek, link(`/memberlist?${range("taggedFrom", "taggedTo")}`)],
+      ["Members Interacted", membersInteractedThisWeek, link(`/memberlist?${range("interactedFrom", "interactedTo")}`)],
+      ["Workshops Posted", workshopsPostedThisWeek, link(`/training?${range("postedFrom", "postedTo")}`)],
+      ["Community Jobs Posted", communityJobsPostedThisWeek, link(`/community-jobs?${range("postedFrom", "postedTo")}`)],
+      ["CV Recommended", cvRecommendedThisWeek, link(`/requirements?${range("allocatedFrom", "allocatedTo")}`)],
     ],
   };
 

@@ -2,7 +2,7 @@
 // Shared search / Filters / Group By / Favorites state for the Members list and
 // Members location pages, so both screens filter members identically.
 import React, { useState, useMemo, useEffect, useTransition } from "react";
-import { collectionGroup, db, getDocs, query, select } from "../firestoreClient";
+import { collection, collectionGroup, db, getDocs, query, select, Timestamp, where } from "../firestoreClient";
 import DualRangeSlider from "../components/DualRangeSlider";
 import FilterAccordionList from "../components/FilterAccordionList";
 import useDebouncedValue from "./useDebouncedValue";
@@ -23,7 +23,17 @@ import {
   parseMemberDate,
 } from "../utils/memberFields";
 import { EMPTY_REQUIREMENT_DATA, loadRequirementApplicants } from "../utils/requirementApplicants";
+import { EMPTY_CLIENTS_JOINED, loadClientsJoined, joinedProjectsFor, clientsFor } from "../utils/clientsJoined";
 import { groupByLabel } from '../utils/multiGroup';
+
+// "Rating" dropdown: average BO employee / referrer stars in ranges.
+// "1-2" = 1 up to (not incl.) 2; the top range "4-5" includes 5.
+const RATING_OPTIONS = ["1-2", "2-3", "3-4", "4-5", "Not rated"];
+const ratingRangeLabel = (rating) => {
+  if (!(rating > 0)) return "Not rated";
+  const low = Math.min(4, Math.max(1, Math.floor(rating)));
+  return `${low}-${low + 1}`;
+};
 
 const toDatePickerValue = (value) => {
   if (!value) return null;
@@ -44,6 +54,64 @@ const parseDateBoundary = (value, endOfDay) => {
   const boundary = new Date(`${value}T${endOfDay ? "23:59:59.999" : "00:00:00"}`);
   return Number.isNaN(boundary.getTime()) ? null : boundary;
 };
+
+const ACTIVITY_LABELS = { tagged: "Tagged", interacted: "Interacted" };
+
+const readActivityFilterParam = () => {
+  const params = new URLSearchParams(window.location.search);
+  for (const kind of Object.keys(ACTIVITY_LABELS)) {
+    const from = params.get(`${kind}From`);
+    if (from) return { kind, from, to: params.get(`${kind}To`) || from };
+  }
+  return null;
+};
+
+const toMillis = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value.toMillis === "function") return value.toMillis();
+  if (typeof value.toDate === "function") return value.toDate().getTime();
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "object") {
+    const seconds = value.seconds ?? value._seconds;
+    return Number.isFinite(seconds) ? seconds * 1000 : null;
+  }
+  const parsed = new Date(value).getTime();
+  return Number.isNaN(parsed) ? null : parsed;
+};
+
+const formatChipDate = (iso) => {
+  const date = toDatePickerValue(iso);
+  return date ? date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : iso;
+};
+
+// Member ids matching a report deep link (see activityFilter in the hook).
+async function loadActivityMemberIds({ kind, from, to }) {
+  const start = parseDateBoundary(from, false);
+  const end = parseDateBoundary(to, true);
+  if (!start || !end) return new Set();
+  if (kind === "tagged") {
+    const snapshot = await getDocs(
+      query(
+        collection(db, "users"),
+        where("skillsUpdatedAt", ">=", Timestamp.fromDate(start)),
+        where("skillsUpdatedAt", "<=", Timestamp.fromDate(end)),
+        select()
+      )
+    );
+    return new Set(snapshot.docs.map((d) => d.id));
+  }
+  const snapshot = await getDocs(query(collectionGroup(db, "interactions"), select("createdAt")));
+  const ids = new Set();
+  const startMs = start.getTime();
+  const endMs = end.getTime();
+  snapshot.docs.forEach((d) => {
+    const at = toMillis(d.data()?.createdAt);
+    if (at === null || at < startMs || at > endMs) return;
+    const userId = d.ref.parent.parent?.id;
+    if (userId) ids.add(userId);
+  });
+  return ids;
+}
 
 // Module-level cache for the supporting fetches (see MemberListPage history):
 // same-session revisits reuse the last result instead of re-scanning.
@@ -151,12 +219,32 @@ export default function useMemberFilters(members) {
   const [registrationDateTo, setRegistrationDateTo] = useState(
     () => new URLSearchParams(window.location.search).get("to") || ""
   );
+  // Report deep links: ?taggedFrom=&taggedTo= (skills/tags updated in that range) or
+  // ?interactedFrom=&interactedTo= (an interaction logged in that range). The
+  // matching member ids are fetched fresh from Firestore — same rule the daily and
+  // weekly report counts use — so the list matches the number in the email.
+  const [activityFilter, setActivityFilter] = useState(readActivityFilterParam);
+  const [activityResult, setActivityResult] = useState({ key: null, ids: null });
+  const activityKey = activityFilter ? `${activityFilter.kind}:${activityFilter.from}:${activityFilter.to}` : null;
+  const activityMemberIds = activityResult.key === activityKey ? activityResult.ids : null;
+  useEffect(() => {
+    if (!activityFilter) return undefined;
+    let cancelled = false;
+    loadActivityMemberIds(activityFilter)
+      .then((ids) => { if (!cancelled) setActivityResult({ key: activityKey, ids }); })
+      .catch((error) => {
+        console.error("Error loading report filter members:", error);
+        if (!cancelled) setActivityResult({ key: activityKey, ids: new Set() });
+      });
+    return () => { cancelled = true; };
+  }, [activityFilter, activityKey]);
   const [ageRange, setAgeRange] = useState([0, 100]);
   const [ratedMemberIds, setRatedMemberIds] = useState(() => new Set());
   // memberId -> average stars of their BO employee + referrer ratings (same as
   // the member popup's header rating; work ratings don't count).
   const [memberRatings, setMemberRatings] = useState(() => new Map());
   const [requirementData, setRequirementData] = useState(EMPTY_REQUIREMENT_DATA);
+  const [clientsJoined, setClientsJoined] = useState(EMPTY_CLIENTS_JOINED);
 
   const [sidebarFilters, setSidebarFilters] = useState(() => ({
     Gender: [],
@@ -169,6 +257,7 @@ export default function useMemberFilters(members) {
     State: [],
     Education: [],
     Project: [],
+    Client: [],
     Requirement: [],
     Status: "All",
     "Placement Status": "All",
@@ -176,6 +265,7 @@ export default function useMemberFilters(members) {
     Tags: [],
     "BO Tags": [],
     "Is Rated?": [],
+    Rating: [],
     "Is Tagged?": new URLSearchParams(window.location.search).get("tagged") === "yes" ? ["Yes"] : [],
     "Regional Partner": [],
   }));
@@ -276,6 +366,18 @@ export default function useMemberFilters(members) {
     return () => { cancelled = true; };
   }, []);
 
+  // "Project" filter: also the client projects members joined, from the
+  // project portal (utils/clientsJoined.js). Failure just leaves them out.
+  useEffect(() => {
+    let cancelled = false;
+    loadClientsJoined()
+      .then((data) => {
+        if (!cancelled) setClientsJoined(data);
+      })
+      .catch((error) => console.error("Error loading clients joined:", error));
+    return () => { cancelled = true; };
+  }, []);
+
   const memberIndex = useMemo(() => {
     // `member` is already normalized once in App.jsx's Layout (normalizeMemberRecord),
     // so full_name/phone_number/category/etc. are already direct properties here.
@@ -295,8 +397,12 @@ export default function useMemberFilters(members) {
       const skills = Array.isArray(member.skills) ? member.skills : parseMemberSkills(member);
       const experienceText = member.experience || member.total_experience || getMemberExperience(member);
       const experienceValue = parseFloat(experienceText);
-      const projectLabels = memberProjectList(member.projects);
+      const projectLabels = memberProjectList([
+        ...memberProjectList(member.projects),
+        ...joinedProjectsFor({ id: member.id, phone_number: phone }, clientsJoined),
+      ]);
       const projectLabelsLower = projectLabels.map((project) => String(project).toLowerCase());
+      const clientLabels = clientsFor({ id: member.id, phone_number: phone }, clientsJoined);
       const registrationDate = parseMemberDate(member.registration_date);
 
       return {
@@ -314,6 +420,7 @@ export default function useMemberFilters(members) {
         __skillsLower: skills.map((skill) => String(skill).toLowerCase()),
         __projects: projectLabels,
         __projectsLower: projectLabelsLower,
+        __clientsLower: clientLabels.map((client) => client.toLowerCase()),
         __searchBlob: [
           name,
           email,
@@ -337,7 +444,7 @@ export default function useMemberFilters(members) {
         __isTagged: skills.some((skill) => String(skill).trim()),
       };
     });
-  }, [members, ratedMemberIds, memberRatings]);
+  }, [members, ratedMemberIds, memberRatings, clientsJoined]);
   // Dynamic filter options — single pass over memberIndex (was 12 passes before)
   const filterOptions = useMemo(() => {
     const genderSet = new Set();
@@ -352,7 +459,7 @@ export default function useMemberFilters(members) {
     const statusSet = new Set();
     const skillsSet = new Set();
     const dataTagsSet = new Set();
-    const projectSet = new Set();
+    const projectSet = new Set(clientsJoined.projectTitles);
     const experiences = [];
 
     for (const member of memberIndex) {
@@ -413,6 +520,7 @@ export default function useMemberFilters(members) {
       State:            toSorted(stateSet),
       Education:        toSorted(educationSet),
       Project:          toSorted(projectSet),
+      Client:           clientsJoined.clientNames,
       Requirement:      requirementData.labels,
       Status:           toSorted(statusSet),
       Tags:             Array.from(skillsSet).sort((a, b) => a.localeCompare(b)),
@@ -420,10 +528,11 @@ export default function useMemberFilters(members) {
       "Placement Status": ["Placed", "Active"],
       Experience:       buckets,
       "Is Rated?":      ["Yes", "No"],
+      Rating:           RATING_OPTIONS,
       "Is Tagged?":     ["Yes", "No"],
       "Regional Partner": ["Active", "Inactive"],
     };
-  }, [memberIndex, requirementData]);
+  }, [memberIndex, requirementData, clientsJoined]);
 
   const ageBounds = useMemo(() => {
     const ages = memberIndex.map((member) => member.age_years).filter((age) => Number.isFinite(age));
@@ -456,6 +565,7 @@ export default function useMemberFilters(members) {
         State: [],
         Education: [],
         Project: [],
+        Client: [],
         Requirement: [],
         Status: "All",
         "Placement Status": "All",
@@ -463,10 +573,12 @@ export default function useMemberFilters(members) {
         Tags: [],
         "BO Tags": [],
         "Is Rated?": [],
+        Rating: [],
         "Is Tagged?": [],
         "Regional Partner": [],
       });
       setRetirementStatus("All");
+      setActivityFilter(null);
       setRegistrationDateFrom("");
       setRegistrationDateTo("");
       setAgeRange([ageBounds.min, ageBounds.max]);
@@ -597,6 +709,15 @@ export default function useMemberFilters(members) {
           continue;
         }
 
+        if (key === "Rating") {
+          // Same stars as the list's Rating column (average BO / referrer rating).
+          if (!values.includes(ratingRangeLabel(member.__rating).toLowerCase())) {
+            matchesSidebar = false;
+            break;
+          }
+          continue;
+        }
+
         if (key === "Is Tagged?") {
           const wantsYes = values.includes("yes");
           const wantsNo = values.includes("no");
@@ -623,6 +744,14 @@ export default function useMemberFilters(members) {
             (r) => exp >= r.min && (r.max === Infinity || exp <= r.max)
           );
           if (!matchesAny) {
+            matchesSidebar = false;
+            break;
+          }
+          continue;
+        }
+
+        if (key === "Client") {
+          if (!values.some((v) => member.__clientsLower.includes(v))) {
             matchesSidebar = false;
             break;
           }
@@ -677,15 +806,19 @@ export default function useMemberFilters(members) {
   const filteredMembers = useMemo(() => {
     const fromBoundaryMs = parseDateBoundary(registrationDateFrom, false)?.getTime() ?? null;
     const toBoundaryMs = parseDateBoundary(registrationDateTo, true)?.getTime() ?? null;
-    if (fromBoundaryMs === null && toBoundaryMs === null) return filteredMembersNoDateRange;
+    // Report deep link still loading its member ids: show nothing rather than everyone.
+    if (activityFilter && !activityMemberIds) return [];
+    if (fromBoundaryMs === null && toBoundaryMs === null && !activityFilter) return filteredMembersNoDateRange;
 
     return filteredMembersNoDateRange.filter((member) => {
+      if (activityFilter && !activityMemberIds.has(member.id)) return false;
+      if (fromBoundaryMs === null && toBoundaryMs === null) return true;
       if (member.__registrationDateMs === null) return false;
       if (fromBoundaryMs !== null && member.__registrationDateMs < fromBoundaryMs) return false;
       if (toBoundaryMs !== null && member.__registrationDateMs > toBoundaryMs) return false;
       return true;
     });
-  }, [filteredMembersNoDateRange, registrationDateFrom, registrationDateTo]);
+  }, [filteredMembersNoDateRange, registrationDateFrom, registrationDateTo, activityFilter, activityMemberIds]);
 
   const filterKeys = [
     "Gender",
@@ -698,11 +831,13 @@ export default function useMemberFilters(members) {
     "City",
     "Education",
     "Project",
+    "Client",
     "Requirement",
     "Tags",
     "BO Tags",
     "Experience",
     "Is Rated?",
+    "Rating",
     "Is Tagged?",
     "Regional Partner",
   ];
@@ -773,6 +908,26 @@ export default function useMemberFilters(members) {
       filterChips.push({ key: `${key}:${value}`, label: value, onRemove: () => handleFilterChange(key, "All") });
     }
   });
+  if (activityFilter) {
+    const { kind, from, to } = activityFilter;
+    const range = from === to ? formatChipDate(from) : `${formatChipDate(from)} – ${formatChipDate(to)}`;
+    filterChips.push({
+      key: "activity",
+      label: `${ACTIVITY_LABELS[kind]}: ${range}${activityMemberIds ? "" : " (loading…)"}`,
+      onRemove: () => setActivityFilter(null),
+    });
+  }
+  if (registrationDateFrom || registrationDateTo) {
+    const range = registrationDateFrom === registrationDateTo || !registrationDateTo
+      ? formatChipDate(registrationDateFrom)
+      : !registrationDateFrom ? `until ${formatChipDate(registrationDateTo)}`
+      : `${formatChipDate(registrationDateFrom)} – ${formatChipDate(registrationDateTo)}`;
+    filterChips.push({
+      key: "registration",
+      label: `Date: ${range}`,
+      onRemove: () => { setRegistrationDateFrom(""); setRegistrationDateTo(""); },
+    });
+  }
   if (retirementStatus !== "All") {
     filterChips.push({ key: "retirement", label: retirementStatus, onRemove: () => setRetirementStatus("All") });
   }
