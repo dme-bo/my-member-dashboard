@@ -89,13 +89,34 @@ function istIso(date) {
   return new Date(date.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
-async function countNewMembersInRange(db, start, end) {
-  const snapshot = await db.collection("users").select(...ENTRY_DATE_FIELDS).get();
-  let count = 0;
-  snapshot.forEach((doc) => {
-    const date = parseLooseDate(firstPresentValue(doc.data(), ENTRY_DATE_FIELDS));
-    if (date && isWithinRange(date, start, end)) count += 1;
+// Same rule as the dashboard (hasDisplayName in src/utils/memberFields.js): a
+// member counts only with a display name or a first/last name — nameless
+// sign-ups are hidden on the Members List, so they are not counted here either.
+const NAME_FIELDS = ["display_name", "displayName", "first_name", "last_name"];
+function hasMemberName(data) {
+  const text = (value) => (value === null || value === undefined ? "" : String(value).trim());
+  return [data.display_name, data.displayName, `${text(data.first_name)} ${text(data.last_name)}`].some((value) => {
+    const t = text(value);
+    return Boolean(t) && !/^no\s*name$/i.test(t);
   });
+}
+
+// One scan of users: the ids of members who have a name, plus each one's entry
+// date. Every member count in the report is limited to these ids.
+async function loadNamedMembers(db) {
+  const snapshot = await db.collection("users").select(...ENTRY_DATE_FIELDS, ...NAME_FIELDS).get();
+  const entryDates = new Map(); // id -> entry Date (or null)
+  snapshot.forEach((doc) => {
+    const data = doc.data();
+    if (!hasMemberName(data)) return;
+    entryDates.set(doc.id, parseLooseDate(firstPresentValue(data, ENTRY_DATE_FIELDS)));
+  });
+  return entryDates;
+}
+
+function countNewMembersInRange(named, start, end) {
+  let count = 0;
+  for (const date of named.values()) if (date && isWithinRange(date, start, end)) count += 1;
   return count;
 }
 
@@ -172,7 +193,7 @@ async function safe(promise, label, fallback = BLANK) {
 // createdAt here would need a COLLECTION_GROUP index this project doesn't
 // have — the collection is small (low hundreds of docs), so an unfiltered
 // scan + client-side date filter avoids needing that index at all.
-async function countMembersInteractedToday(db, today, tomorrow) {
+async function countMembersInteractedToday(db, today, tomorrow, named) {
   const snapshot = await db.collectionGroup("interactions").select("createdAt").get();
   const memberIds = new Set();
   snapshot.forEach((doc) => {
@@ -181,7 +202,7 @@ async function countMembersInteractedToday(db, today, tomorrow) {
     const owner = doc.ref.parent.parent;
     // Only interactions logged on a member (users/{id}/interactions) — the same
     // set the Members List link shows.
-    if (owner && owner.parent?.id === "users") memberIds.add(owner.id);
+    if (owner && owner.parent?.id === "users" && named.has(owner.id)) memberIds.add(owner.id);
   });
   return memberIds.size;
 }
@@ -189,8 +210,15 @@ async function countMembersInteractedToday(db, today, tomorrow) {
 // `skillsUpdatedAt` is a real Firestore Timestamp set whenever a member's
 // skills/tags are written — a single-field range query on one collection,
 // so unlike the interactions collection group this needs no extra index.
-async function countMembersTaggedToday(db, today, tomorrow) {
-  return countOf(db.collection("users").where("skillsUpdatedAt", ">=", today).where("skillsUpdatedAt", "<", tomorrow));
+async function countMembersTaggedToday(db, today, tomorrow, named) {
+  const snapshot = await db.collection("users").where("skillsUpdatedAt", ">=", today).where("skillsUpdatedAt", "<", tomorrow).select().get();
+  return snapshot.docs.filter((doc) => named.has(doc.id)).length;
+}
+
+// Allocations (CV Recommended) made in the range, for named members only.
+async function countAllocationsInRange(db, start, end, named) {
+  const snapshot = await db.collection("allocations").where("allocatedAt", ">=", start).where("allocatedAt", "<", end).select("userId").get();
+  return snapshot.docs.filter((doc) => named.has(doc.data().userId)).length;
 }
 
 // Regional Partner isn't its own collection — it's a flag on the member's own
@@ -204,16 +232,16 @@ async function fetchRegionalPartners(db) {
     .where("is_regional_partner", "==", true)
     .select("regional_partner_status", "regional_partner_marked_at")
     .get();
-  return snapshot.docs.map((doc) => doc.data());
+  return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
 }
 
-function countActivePartners(partners) {
-  return partners.filter((p) => p.regional_partner_status !== "Inactive").length;
+function countActivePartners(partners, named) {
+  return partners.filter((p) => named.has(p.id) && p.regional_partner_status !== "Inactive").length;
 }
 
-function countNewActivePartnersInRange(partners, start, end) {
+function countNewActivePartnersInRange(partners, start, end, named) {
   return partners.filter((p) => {
-    if (p.regional_partner_status === "Inactive") return false;
+    if (!named.has(p.id) || p.regional_partner_status === "Inactive") return false;
     const markedAt = parseLooseDate(p.regional_partner_marked_at);
     return markedAt && isWithinRange(markedAt, start, end);
   }).length;
@@ -225,6 +253,8 @@ function countNewActivePartnersInRange(partners, start, end) {
 export async function buildDailyReport(db) {
   const today = istDayStart();
   const tomorrow = addDays(today, 1);
+  // Members without a name are left out of every member count below.
+  const named = await loadNamedMembers(db);
 
   const [
     totalMembers,
@@ -241,15 +271,15 @@ export async function buildDailyReport(db) {
     activeWorkshops,
     tcsRequirements,
   ] = await Promise.all([
-    safe(countOf(db.collection("users")), "Total Members"),
-    safe(countNewMembersInRange(db, today, tomorrow), "New Members Added Today"),
+    named.size,
+    countNewMembersInRange(named, today, tomorrow),
     safe(fetchRegionalPartners(db), "Regional Partners", []),
-    safe(countMembersTaggedToday(db, today, tomorrow), "Members Tagged Today"),
-    safe(countMembersInteractedToday(db, today, tomorrow), "Members Interacted Today"),
+    safe(countMembersTaggedToday(db, today, tomorrow, named), "Members Tagged Today"),
+    safe(countMembersInteractedToday(db, today, tomorrow, named), "Members Interacted Today"),
     safe(countWorkshopsPostedInRange(db, today, tomorrow), "Workshops Posted Today"),
     safe(countCommunityJobsPostedInRange(db, today, tomorrow), "Community Jobs Posted Today"),
     safe(
-      countOf(db.collection("allocations").where("allocatedAt", ">=", today).where("allocatedAt", "<", tomorrow)),
+      countAllocationsInRange(db, today, tomorrow, named),
       "CV Recommended Today"
     ),
     safe(countOf(db.collection("jobsmaster").where("job_status", "==", "Open").where("job_isdraft", "==", false)), "Jobs Open"),
@@ -259,8 +289,8 @@ export async function buildDailyReport(db) {
     safe(countOf(db.collection("projectsmaster").where("project_company", "==", TCS_TEMP_STAFFING_COMPANY)), "TCS City Requirement"),
   ]);
 
-  const totalPartners = countActivePartners(regionalPartners);
-  const newPartnersToday = countNewActivePartnersInRange(regionalPartners, today, tomorrow);
+  const totalPartners = countActivePartners(regionalPartners, named);
+  const newPartnersToday = countNewActivePartnersInRange(regionalPartners, today, tomorrow, named);
 
   const overview = {
     headers: ["Total Existing Members", "Total Regional Partners"],
@@ -318,6 +348,8 @@ export async function buildWeeklyReport(db) {
   const today = istDayStart();
   const tomorrow = addDays(today, 1);
   const weekStart = addDays(today, -6);
+  // Members without a name are left out of every member count below.
+  const named = await loadNamedMembers(db);
 
   const [
     totalMembers,
@@ -334,15 +366,15 @@ export async function buildWeeklyReport(db) {
     activeWorkshops,
     tcsRequirements,
   ] = await Promise.all([
-    safe(countOf(db.collection("users")), "Total Members"),
-    safe(countNewMembersInRange(db, weekStart, tomorrow), "New Members Added This Week"),
+    named.size,
+    countNewMembersInRange(named, weekStart, tomorrow),
     safe(fetchRegionalPartners(db), "Regional Partners", []),
-    safe(countMembersTaggedToday(db, weekStart, tomorrow), "Members Tagged This Week"),
-    safe(countMembersInteractedToday(db, weekStart, tomorrow), "Members Interacted This Week"),
+    safe(countMembersTaggedToday(db, weekStart, tomorrow, named), "Members Tagged This Week"),
+    safe(countMembersInteractedToday(db, weekStart, tomorrow, named), "Members Interacted This Week"),
     safe(countWorkshopsPostedInRange(db, weekStart, tomorrow), "Workshops Posted This Week"),
     safe(countCommunityJobsPostedInRange(db, weekStart, tomorrow), "Community Jobs Posted This Week"),
     safe(
-      countOf(db.collection("allocations").where("allocatedAt", ">=", weekStart).where("allocatedAt", "<", tomorrow)),
+      countAllocationsInRange(db, weekStart, tomorrow, named),
       "CV Recommended This Week"
     ),
     safe(countOf(db.collection("jobsmaster").where("job_status", "==", "Open").where("job_isdraft", "==", false)), "Jobs Open"),
@@ -352,8 +384,8 @@ export async function buildWeeklyReport(db) {
     safe(countOf(db.collection("projectsmaster").where("project_company", "==", TCS_TEMP_STAFFING_COMPANY)), "TCS City Requirement"),
   ]);
 
-  const totalPartners = countActivePartners(regionalPartners);
-  const newPartnersThisWeek = countNewActivePartnersInRange(regionalPartners, weekStart, tomorrow);
+  const totalPartners = countActivePartners(regionalPartners, named);
+  const newPartnersThisWeek = countNewActivePartnersInRange(regionalPartners, weekStart, tomorrow, named);
 
   const overview = {
     headers: ["Total Existing Members", "Total Regional Partners"],

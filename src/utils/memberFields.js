@@ -582,9 +582,10 @@ export const normalizeMemberRecord = (raw = {}) => {
     full_name: fullName,
     display_name: pickMemberText(raw, ["display_name", "displayName"], fullName),
     // display_name above falls back to other name fields; this records whether
-    // the member's own display_name is filled (the Member List hides those
-    // without, and those saved as the placeholder "No Name").
-    hasDisplayName: [raw.display_name, raw.displayName].some((value) => {
+    // the member has a real name of their own: display_name, or first/last name
+    // (members without one — or saved as the placeholder "No Name" — are hidden
+    // everywhere and not counted, including the report's New Members count).
+    hasDisplayName: [raw.display_name, raw.displayName, `${toText(raw.first_name)} ${toText(raw.last_name)}`].some((value) => {
       const text = toText(value);
       return Boolean(text) && !/^no\s*name$/i.test(text);
     }),
