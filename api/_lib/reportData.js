@@ -97,7 +97,7 @@ function hasMemberName(data) {
   const text = (value) => (value === null || value === undefined ? "" : String(value).trim());
   return [data.display_name, data.displayName, `${text(data.first_name)} ${text(data.last_name)}`].some((value) => {
     const t = text(value);
-    return Boolean(t) && !/^no\s*name$/i.test(t);
+    return Boolean(t) && !/^(no\s*name|new\s*user)$/i.test(t);
   });
 }
 
