@@ -175,6 +175,28 @@ async function countActiveWorkshops(db) {
 
 const countOf = (query) => query.count().get().then((snap) => snap.data().count);
 
+// Live projects use either status "Active" or "Open"; drafts aren't live.
+// TCS-run projects are "Temp Staffing" (the TCS City Requirement row), so the
+// Project Requirement row counts every other company. Both rows count only
+// open, non-draft projects — the old TCS row also counted archived ones.
+const OPEN_PROJECT_STATUSES = new Set(["active", "open"]);
+
+async function countOpenProjects(db) {
+  const snapshot = await db.collection("projectsmaster")
+    .select("project_status", "project_isdraft", "project_company")
+    .get();
+  let tcs = 0;
+  let projects = 0;
+  snapshot.forEach((doc) => {
+    const data = doc.data();
+    if (data.project_isdraft === true) return;
+    if (!OPEN_PROJECT_STATUSES.has(String(data.project_status || "").trim().toLowerCase())) return;
+    if (String(data.project_company || "").trim() === TCS_TEMP_STAFFING_COMPANY) tcs += 1;
+    else projects += 1;
+  });
+  return { tcs, projects };
+}
+
 const BLANK = "";
 
 // A metric failing (e.g. a Firestore composite index that hasn't been
@@ -202,6 +224,32 @@ async function countMembersInteractedToday(db, today, tomorrow, named) {
     const owner = doc.ref.parent.parent;
     // Only interactions logged on a member (users/{id}/interactions) — the same
     // set the Members List link shows.
+    if (owner && owner.parent?.id === "users" && named.has(owner.id)) memberIds.add(owner.id);
+  });
+  return memberIds.size;
+}
+
+// A rating is an interaction with a rating type other than "not_rated" and at
+// least one star given — the same rule as the Members List "Is Rated?" filter.
+const isRatedInteraction = (data) =>
+  Boolean(data.ratingType) &&
+  data.ratingType !== "not_rated" &&
+  // Hand-entered work ratings no longer count: work ratings come from the client portal.
+  data.ratingType !== "work_related" &&
+  (Number(data.boRating) > 0 || Number(data.referrerRating) > 0);
+
+// Distinct named members who were rated in the range (by the rating's createdAt).
+async function countMembersRatedInRange(db, start, end, named) {
+  const snapshot = await db.collectionGroup("interactions")
+    .select("createdAt", "ratingType", "workRating", "boRating", "referrerRating")
+    .get();
+  const memberIds = new Set();
+  snapshot.forEach((doc) => {
+    const data = doc.data();
+    if (!isRatedInteraction(data)) return;
+    const createdAt = parseLooseDate(data.createdAt);
+    if (!createdAt || createdAt < start || createdAt >= end) return;
+    const owner = doc.ref.parent.parent;
     if (owner && owner.parent?.id === "users" && named.has(owner.id)) memberIds.add(owner.id);
   });
   return memberIds.size;
@@ -262,20 +310,21 @@ export async function buildDailyReport(db) {
     regionalPartners,
     membersTaggedToday,
     membersInteractedToday,
+    membersRatedToday,
     workshopsPostedToday,
     communityJobsPostedToday,
     cvRecommendedToday,
     jobsOpen,
-    projectsOpen,
+    openProjects,
     communityJobsOpen,
     activeWorkshops,
-    tcsRequirements,
   ] = await Promise.all([
     named.size,
     countNewMembersInRange(named, today, tomorrow),
     safe(fetchRegionalPartners(db), "Regional Partners", []),
     safe(countMembersTaggedToday(db, today, tomorrow, named), "Members Tagged Today"),
     safe(countMembersInteractedToday(db, today, tomorrow, named), "Members Interacted Today"),
+    safe(countMembersRatedInRange(db, today, tomorrow, named), "Members Rated Today"),
     safe(countWorkshopsPostedInRange(db, today, tomorrow), "Workshops Posted Today"),
     safe(countCommunityJobsPostedInRange(db, today, tomorrow), "Community Jobs Posted Today"),
     safe(
@@ -283,10 +332,9 @@ export async function buildDailyReport(db) {
       "CV Recommended Today"
     ),
     safe(countOf(db.collection("jobsmaster").where("job_status", "==", "Open").where("job_isdraft", "==", false)), "Jobs Open"),
-    safe(countOf(db.collection("projectsmaster").where("project_status", "==", "Open")), "Projects Open"),
+    safe(countOpenProjects(db), "Projects Open", { tcs: BLANK, projects: BLANK }),
     safe(countOpenCommunityJobs(db), "Community Jobs Open"),
     safe(countActiveWorkshops(db), "Active Workshops"),
-    safe(countOf(db.collection("projectsmaster").where("project_company", "==", TCS_TEMP_STAFFING_COMPANY)), "TCS City Requirement"),
   ]);
 
   const totalPartners = countActivePartners(regionalPartners, named);
@@ -311,6 +359,7 @@ export async function buildDailyReport(db) {
       ["New Members Added", newMembersToday, link(`/memberlist?from=${todayIso}&to=${todayIso}`)],
       ["Members Tagged", membersTaggedToday, link(`/memberlist?taggedFrom=${todayIso}&taggedTo=${todayIso}`)],
       ["Members Interacted", membersInteractedToday, link(`/memberlist?interactedFrom=${todayIso}&interactedTo=${todayIso}`)],
+      ["Members Rated", membersRatedToday, link(`/memberlist?ratedFrom=${todayIso}&ratedTo=${todayIso}`)],
       ["Workshop Posted", workshopsPostedToday, link(`/training?postedFrom=${todayIso}&postedTo=${todayIso}`)],
       ["Community Job Posted", communityJobsPostedToday, link(`/community-jobs?postedFrom=${todayIso}&postedTo=${todayIso}`)],
       ["CV Recommended", cvRecommendedToday, link(`/requirements?allocatedFrom=${todayIso}&allocatedTo=${todayIso}`)],
@@ -320,11 +369,11 @@ export async function buildDailyReport(db) {
   const status = {
     headers: ["Item", "Value", "Link"],
     rows: [
-      ["TCS City Requirement", tcsRequirements, link(`/requirements?filter=${encodeURIComponent("Temp Staffing")}`)],
-      ["Project Requirement (Open)", projectsOpen, link(`/requirements?filter=${encodeURIComponent("Projects")}`)],
-      ["No. of Recruitment Profile Working (Open Jobs)", jobsOpen, link(`/requirements?filter=${encodeURIComponent("Recruitment")}`)],
-      ["No. of Community Jobs (Open)", communityJobsOpen, link("/community-jobs")],
-      ["No. of Workshops (Active)", activeWorkshops, link("/training")],
+      ["TCS City Requirement (Open)", openProjects.tcs, link(`/requirements?filter=${encodeURIComponent("Temp Staffing")}&status=open`)],
+      ["Project Requirement (Open)", openProjects.projects, link(`/requirements?filter=${encodeURIComponent("Projects")}&status=open`)],
+      ["No. of Recruitment Profile Working (Open Jobs)", jobsOpen, link(`/requirements?filter=${encodeURIComponent("Recruitment")}&status=open`)],
+      ["No. of Community Jobs (Open)", communityJobsOpen, link("/community-jobs?status=Open")],
+      ["No. of Workshops (Active)", activeWorkshops, link("/training?status=Upcoming")],
     ],
   };
 
@@ -357,20 +406,21 @@ export async function buildWeeklyReport(db) {
     regionalPartners,
     membersTaggedThisWeek,
     membersInteractedThisWeek,
+    membersRatedThisWeek,
     workshopsPostedThisWeek,
     communityJobsPostedThisWeek,
     cvRecommendedThisWeek,
     jobsOpen,
-    projectsOpen,
+    openProjects,
     communityJobsOpen,
     activeWorkshops,
-    tcsRequirements,
   ] = await Promise.all([
     named.size,
     countNewMembersInRange(named, weekStart, tomorrow),
     safe(fetchRegionalPartners(db), "Regional Partners", []),
     safe(countMembersTaggedToday(db, weekStart, tomorrow, named), "Members Tagged This Week"),
     safe(countMembersInteractedToday(db, weekStart, tomorrow, named), "Members Interacted This Week"),
+    safe(countMembersRatedInRange(db, weekStart, tomorrow, named), "Members Rated This Week"),
     safe(countWorkshopsPostedInRange(db, weekStart, tomorrow), "Workshops Posted This Week"),
     safe(countCommunityJobsPostedInRange(db, weekStart, tomorrow), "Community Jobs Posted This Week"),
     safe(
@@ -378,10 +428,9 @@ export async function buildWeeklyReport(db) {
       "CV Recommended This Week"
     ),
     safe(countOf(db.collection("jobsmaster").where("job_status", "==", "Open").where("job_isdraft", "==", false)), "Jobs Open"),
-    safe(countOf(db.collection("projectsmaster").where("project_status", "==", "Open")), "Projects Open"),
+    safe(countOpenProjects(db), "Projects Open", { tcs: BLANK, projects: BLANK }),
     safe(countOpenCommunityJobs(db), "Community Jobs Open"),
     safe(countActiveWorkshops(db), "Active Workshops"),
-    safe(countOf(db.collection("projectsmaster").where("project_company", "==", TCS_TEMP_STAFFING_COMPANY)), "TCS City Requirement"),
   ]);
 
   const totalPartners = countActivePartners(regionalPartners, named);
@@ -404,6 +453,7 @@ export async function buildWeeklyReport(db) {
       ["New Members Added", newMembersThisWeek, link(`/memberlist?from=${weekStartIso}&to=${todayIso}`)],
       ["Members Tagged", membersTaggedThisWeek, link(`/memberlist?${range("taggedFrom", "taggedTo")}`)],
       ["Members Interacted", membersInteractedThisWeek, link(`/memberlist?${range("interactedFrom", "interactedTo")}`)],
+      ["Members Rated", membersRatedThisWeek, link(`/memberlist?${range("ratedFrom", "ratedTo")}`)],
       ["Workshops Posted", workshopsPostedThisWeek, link(`/training?${range("postedFrom", "postedTo")}`)],
       ["Community Jobs Posted", communityJobsPostedThisWeek, link(`/community-jobs?${range("postedFrom", "postedTo")}`)],
       ["CV Recommended", cvRecommendedThisWeek, link(`/requirements?${range("allocatedFrom", "allocatedTo")}`)],
@@ -413,11 +463,11 @@ export async function buildWeeklyReport(db) {
   const status = {
     headers: ["Item", "Value", "Link"],
     rows: [
-      ["TCS City Requirement", tcsRequirements, link(`/requirements?filter=${encodeURIComponent("Temp Staffing")}`)],
-      ["Project Requirement (Open)", projectsOpen, link(`/requirements?filter=${encodeURIComponent("Projects")}`)],
-      ["No. of Recruitment Profile Working (Open Jobs)", jobsOpen, link(`/requirements?filter=${encodeURIComponent("Recruitment")}`)],
-      ["No. of Community Jobs (Open)", communityJobsOpen, link("/community-jobs")],
-      ["No. of Workshops (Active)", activeWorkshops, link("/training")],
+      ["TCS City Requirement (Open)", openProjects.tcs, link(`/requirements?filter=${encodeURIComponent("Temp Staffing")}&status=open`)],
+      ["Project Requirement (Open)", openProjects.projects, link(`/requirements?filter=${encodeURIComponent("Projects")}&status=open`)],
+      ["No. of Recruitment Profile Working (Open Jobs)", jobsOpen, link(`/requirements?filter=${encodeURIComponent("Recruitment")}&status=open`)],
+      ["No. of Community Jobs (Open)", communityJobsOpen, link("/community-jobs?status=Open")],
+      ["No. of Workshops (Active)", activeWorkshops, link("/training?status=Upcoming")],
     ],
   };
 

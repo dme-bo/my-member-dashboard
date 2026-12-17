@@ -23,13 +23,15 @@ import {
   parseMemberDate,
 } from "../utils/memberFields";
 import { EMPTY_REQUIREMENT_DATA, loadRequirementApplicants } from "../utils/requirementApplicants";
-import { EMPTY_CLIENTS_JOINED, loadClientsJoined, joinedProjectsFor, clientsFor } from "../utils/clientsJoined";
+import { EMPTY_CLIENTS_JOINED, loadClientsJoined, joinedProjectsFor, clientsFor, clientWorkRatingsFor } from "../utils/clientsJoined";
 import { groupByLabel } from '../utils/multiGroup';
 
-// "Rating" dropdown: average BO employee / referrer stars in ranges.
+// "Rating" dropdown: the same rating as the list column (Blacklisted, else the
+// client work rating, else the BO employee / referrer average) in ranges.
 // "1-2" = 1 up to (not incl.) 2; the top range "4-5" includes 5.
-const RATING_OPTIONS = ["1-2", "2-3", "3-4", "4-5", "Not rated"];
-const ratingRangeLabel = (rating) => {
+const RATING_OPTIONS = ["Blacklisted", "1-2", "2-3", "3-4", "4-5", "Not rated"];
+const ratingRangeLabel = (rating, blacklisted = false) => {
+  if (blacklisted) return "Blacklisted";
   if (!(rating > 0)) return "Not rated";
   const low = Math.min(4, Math.max(1, Math.floor(rating)));
   return `${low}-${low + 1}`;
@@ -55,7 +57,15 @@ const parseDateBoundary = (value, endOfDay) => {
   return Number.isNaN(boundary.getTime()) ? null : boundary;
 };
 
-const ACTIVITY_LABELS = { tagged: "Tagged", interacted: "Interacted" };
+const ACTIVITY_LABELS = { tagged: "Tagged", interacted: "Interacted", rated: "Rated" };
+
+// Same rule as the "Is Rated?" filter and the report's "Members Rated" count.
+const isRatedInteraction = (data) =>
+  Boolean(data?.ratingType) &&
+  data.ratingType !== "not_rated" &&
+  // Hand-entered work ratings no longer count: work ratings come from the client portal.
+  data.ratingType !== "work_related" &&
+  (Number(data.boRating) > 0 || Number(data.referrerRating) > 0);
 
 const readActivityFilterParam = () => {
   const params = new URLSearchParams(window.location.search);
@@ -100,11 +110,15 @@ async function loadActivityMemberIds({ kind, from, to }) {
     );
     return new Set(snapshot.docs.map((d) => d.id));
   }
-  const snapshot = await getDocs(query(collectionGroup(db, "interactions"), select("createdAt")));
+  const fields = kind === "rated"
+    ? ["createdAt", "ratingType", "workRating", "boRating", "referrerRating"]
+    : ["createdAt"];
+  const snapshot = await getDocs(query(collectionGroup(db, "interactions"), select(...fields)));
   const ids = new Set();
   const startMs = start.getTime();
   const endMs = end.getTime();
   snapshot.docs.forEach((d) => {
+    if (kind === "rated" && !isRatedInteraction(d.data())) return;
     const at = toMillis(d.data()?.createdAt);
     if (at === null || at < startMs || at > endMs) return;
     const userId = d.ref.parent.parent?.id;
@@ -116,7 +130,7 @@ async function loadActivityMemberIds({ kind, from, to }) {
 // Module-level cache for the supporting fetches (see MemberListPage history):
 // same-session revisits reuse the last result instead of re-scanning.
 export const SUPPORTING_DATA_TTL_MS = 60_000;
-let ratedMembersCache = null; // { timestamp, ratedIds }
+let ratedMembersCache = null; // { timestamp, ratedIds, ratings, blacklistedIds }
 
 // Group By fields offered in the Odoo-style toolbar — the same full field
 // list as the Filters accordion, so Group By has parity with Filters like
@@ -243,6 +257,8 @@ export default function useMemberFilters(members) {
   // memberId -> average stars of their BO employee + referrer ratings (same as
   // the member popup's header rating; work ratings don't count).
   const [memberRatings, setMemberRatings] = useState(() => new Map());
+  // members with an interaction logged under the category "Blacklisted"
+  const [blacklistedIds, setBlacklistedIds] = useState(() => new Set());
   const [requirementData, setRequirementData] = useState(EMPTY_REQUIREMENT_DATA);
   const [clientsJoined, setClientsJoined] = useState(EMPTY_CLIENTS_JOINED);
 
@@ -305,32 +321,37 @@ export default function useMemberFilters(members) {
         if (ratedMembersCache && Date.now() - ratedMembersCache.timestamp < SUPPORTING_DATA_TTL_MS) {
           setRatedMemberIds(ratedMembersCache.ratedIds);
           setMemberRatings(ratedMembersCache.ratings);
+          setBlacklistedIds(ratedMembersCache.blacklistedIds || new Set());
           return;
         }
 
         const snapshot = await getDocs(
           query(
             collectionGroup(db, "interactions"),
-            select("ratingType", "workRating", "boRating", "referrerRating")
+            select("ratingType", "workRating", "boRating", "referrerRating", "category", "blacklisted")
           )
         );
         const ratedIds = new Set();
         const starTotals = new Map(); // memberId -> { sum, count }
+        const blacklisted = new Set();
 
         snapshot.docs.forEach((interactionDoc) => {
           const data = interactionDoc.data() || {};
-          const isRated =
-            data.ratingType &&
-            data.ratingType !== "not_rated" &&
-            (Number(data.workRating) > 0 || Number(data.boRating) > 0 || Number(data.referrerRating) > 0);
+          if (data.category === "Blacklisted") {
+            const blacklistedUser = interactionDoc.ref.parent.parent?.id;
+            if (blacklistedUser) blacklisted.add(blacklistedUser);
+          }
+          const isRated = isRatedInteraction(data);
           if (!isRated) return;
 
           const userId = interactionDoc.ref.parent.parent?.id;
           if (!userId) return;
           ratedIds.add(userId);
 
-          const stars =
-            data.ratingType === "bo_employee" ? Number(data.boRating)
+          // A blacklisted rating may carry stars, but they never count towards the average.
+          const ratingBlacklisted = data.blacklisted === true || data.category === "Blacklisted";
+          const stars = ratingBlacklisted ? 0
+            : data.ratingType === "bo_employee" ? Number(data.boRating)
               : data.ratingType === "referrer" ? Number(data.referrerRating)
               : 0;
           if (stars > 0) {
@@ -342,9 +363,10 @@ export default function useMemberFilters(members) {
         });
 
         const ratings = new Map([...starTotals].map(([id, { sum, count }]) => [id, sum / count]));
-        ratedMembersCache = { timestamp: Date.now(), ratedIds, ratings };
+        ratedMembersCache = { timestamp: Date.now(), ratedIds, ratings, blacklistedIds: blacklisted };
         setRatedMemberIds(ratedIds);
         setMemberRatings(ratings);
+        setBlacklistedIds(blacklisted);
       } catch (error) {
         console.error("Error loading rated members:", error);
       }
@@ -440,11 +462,21 @@ export default function useMemberFilters(members) {
         __dataTagsLower: (Array.isArray(member.tags) ? member.tags : []).map((tag) => String(tag).toLowerCase()),
         __registrationDateMs: registrationDate ? registrationDate.getTime() : null,
         __isRated: ratedMemberIds.has(member.id),
-        __rating: memberRatings.get(member.id) || 0, // 0 = no BO/referrer rating
+        // Client Work Related rating (portal) first; else BO employee / referrer average; 0 = none.
+        __rating: (() => {
+          const clientStars = clientWorkRatingsFor({ id: member.id, phone_number: phone }, clientsJoined)
+            .map((entry) => (entry.rating && !entry.rating.blacklisted ? Number(entry.rating.stars) : 0))
+            .filter((stars) => stars > 0);
+          if (clientStars.length) return clientStars.reduce((sum, stars) => sum + stars, 0) / clientStars.length;
+          return memberRatings.get(member.id) || 0;
+        })(),
+        __blacklisted:
+          blacklistedIds.has(member.id) ||
+          clientWorkRatingsFor({ id: member.id, phone_number: phone }, clientsJoined).some((entry) => entry.rating?.blacklisted),
         __isTagged: skills.some((skill) => String(skill).trim()),
       };
     });
-  }, [members, ratedMemberIds, memberRatings, clientsJoined]);
+  }, [members, ratedMemberIds, memberRatings, clientsJoined, blacklistedIds]);
   // Dynamic filter options — single pass over memberIndex (was 12 passes before)
   const filterOptions = useMemo(() => {
     const genderSet = new Set();
@@ -710,8 +742,8 @@ export default function useMemberFilters(members) {
         }
 
         if (key === "Rating") {
-          // Same stars as the list's Rating column (average BO / referrer rating).
-          if (!values.includes(ratingRangeLabel(member.__rating).toLowerCase())) {
+          // Same as the list's Rating column (Blacklisted / work rating / BO-referrer average).
+          if (!values.includes(ratingRangeLabel(member.__rating, member.__blacklisted).toLowerCase())) {
             matchesSidebar = false;
             break;
           }

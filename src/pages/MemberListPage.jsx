@@ -88,7 +88,7 @@ const MEMBER_SORT_ACCESSORS = {
   rank: (m) => m.rank,
   state: (m) => m.state,
   city: (m) => m.city,
-  rating: (m) => m.__rating || 0,
+  rating: (m) => (m.__blacklisted ? -1 : m.__rating || 0), // blacklisted sorts below unrated
   tags: (m) => (m.__skills || []).length,
   // Ascending: active partners, then inactive partners, then non-partners.
   partner: (m) => (m.is_regional_partner ? (m.regional_partner_status === "Inactive" ? 1 : 0) : 2),
@@ -138,9 +138,13 @@ const cellStyle = {
 
 // Average BO employee / referrer stars, e.g. ★ 4.5; a dash when not rated.
 const formatRating = (rating) => (rating ? (Number.isInteger(rating) ? String(rating) : rating.toFixed(1)) : "");
-const RatingCell = ({ rating }) => (
-  <div style={cellStyle} title={rating ? `${formatRating(rating)} out of 5` : "Not rated yet"}>
-    {rating ? (
+const RatingCell = ({ rating, blacklisted }) => (
+  <div style={cellStyle} title={blacklisted ? "Logged as Blacklisted on the Interactions page" : rating ? `${formatRating(rating)} out of 5` : "Not rated yet"}>
+    {blacklisted ? (
+      <span style={{ padding: "2px 6px", borderRadius: "5px", background: "#dc2626", color: "#fff", fontSize: "10.5px", fontWeight: 700, whiteSpace: "nowrap" }}>
+        Blacklisted
+      </span>
+    ) : rating ? (
       <span style={{ display: "inline-flex", alignItems: "center", gap: "4px", color: "#334155", fontWeight: 600 }}>
         <span aria-hidden="true" style={{ color: "#f59e0b" }}>★</span>
         {formatRating(rating)}
@@ -215,7 +219,7 @@ const VirtualRow = React.memo(({ index, style, data }) => {
       <div style={{ ...cellStyle, fontWeight: 500, color: "#111827" }}>
         {member.__name || "—"}
       </div>
-      <RatingCell rating={member.__rating} />
+      <RatingCell rating={member.__rating} blacklisted={member.__blacklisted} />
       <div style={cellStyle}>{member.phone_number || "—"}</div>
       <div style={cellStyle}>{member.category || "—"}</div>
       <div style={cellStyle}>{member.service || "—"}</div>
@@ -938,7 +942,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
 
     const dataToExport = exportMembers.map((member) => ({
       Name: getMemberName(member),
-      Rating: member.__rating ? formatRating(member.__rating) : "",
+      Rating: member.__blacklisted ? "Blacklisted" : member.__rating ? formatRating(member.__rating) : "",
       Mobile: getMemberPhone(member) || "",
       Email: getMemberEmail(member) || "",
       Category: getMemberCategory(member) || "",

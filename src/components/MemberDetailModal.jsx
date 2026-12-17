@@ -18,6 +18,7 @@ import {
   where,
 } from "../firestoreClient";
 import { normalizeMemberRecord, getMemberName, getMemberPhone, getMemberEmail, getMemberCategory, parseMemberDate } from "../utils/memberFields";
+import { loadClientsJoined, clientWorkRatingsFor } from "../utils/clientsJoined";
 import RecordPager from "./RecordPager";
 import MemberSearchSelect from "./MemberSearchSelect";
 import SkeletonLoader from "./SkeletonLoader";
@@ -155,6 +156,23 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
   const fullName = getMemberName(normalizedMember) || "N/A";
   const userId = normalizedMember.id || normalizedMember.uid || normalizedMember.member_id;
   const phoneNumber = getMemberPhone(normalizedMember);
+
+  // Work-related rating comes only from the client portal (/api/clients-joined):
+  // one row per client project the member joined, with the client's rating.
+  const [clientWork, setClientWork] = useState({ loading: true, error: false, data: null });
+  useEffect(() => {
+    let cancelled = false;
+    loadClientsJoined()
+      .then((data) => { if (!cancelled) setClientWork({ loading: false, error: false, data }); })
+      .catch((error) => {
+        console.error("Error loading client work ratings:", error);
+        if (!cancelled) setClientWork({ loading: false, error: true, data: null });
+      });
+    return () => { cancelled = true; };
+  }, []);
+  const clientWorkRatings = clientWork.data
+    ? clientWorkRatingsFor({ id: member?.id || userId, phone_number: phoneNumber }, clientWork.data)
+    : [];
   const memberEmail = getMemberEmail(normalizedMember);
 
   const tabs = [
@@ -169,24 +187,55 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     { id: "rating", label: "Rating" },
   ];
 
-  // No default: a member has no rating until a BO employee or referrer rates
-  // them. The score is the average of the stars given in those ratings
-  // (work-related ratings don't affect it).
-  const givenStars = savedNotes
-    .map((note) =>
-      note.ratingType === RATING_TYPES.boEmployee ? Number(note.boRating)
-        : note.ratingType === RATING_TYPES.referrer ? Number(note.referrerRating)
-        : 0
-    )
+  // Rating shown in the header, in order of priority:
+  //   1. Blacklisted (see isBlacklisted below)
+  //   2. the client's Work Related rating from the project portal (average if several)
+  //   3. otherwise the average of the BO employee and referrer ratings
+  // No default: a member has no rating until someone rates them.
+  const clientStars = clientWorkRatings
+    .map((entry) => (entry.rating && !entry.rating.blacklisted ? Number(entry.rating.stars) : 0))
     .filter((stars) => stars > 0);
+  const givenStars = clientStars.length
+    ? clientStars
+    : savedNotes
+        .map((note) =>
+          note.blacklisted ? 0 // a blacklisted rating never counts towards the average
+            : note.ratingType === RATING_TYPES.boEmployee ? Number(note.boRating)
+            : note.ratingType === RATING_TYPES.referrer ? Number(note.referrerRating)
+            : 0
+        )
+        .filter((stars) => stars > 0);
+  const ratingSource = clientStars.length ? "Work related" : givenStars.length ? "BO member / referrer" : "";
   const averageRating = givenStars.length ? givenStars.reduce((sum, stars) => sum + stars, 0) / givenStars.length : 0;
   const rating = Math.round(averageRating); // whole stars to light up
+  // Logged as "Blacklisted" on the Interactions page: shown instead of the stars.
+  // ...or blacklisted by a client on the project portal (Work Related Rating).
+  const isBlacklisted =
+    savedNotes.some((note) => note.category === "Blacklisted") ||
+    clientWorkRatings.some((entry) => entry.rating?.blacklisted);
   const ratingLabel = averageRating ? `${Number.isInteger(averageRating) ? averageRating : averageRating.toFixed(1)}/5` : "No rating yet";
 
   const noteEntries = savedNotes.filter((note) => note.entryType !== "rating");
-  const ratingEntries = savedNotes.filter((note) => note.entryType === "rating");
+  // Manually entered "Work Related" ratings are no longer shown — work ratings
+  // now come from the client portal (see clientWorkRatings). The old entries stay in Firestore.
+  const ratingEntries = savedNotes.filter((note) => note.entryType === "rating" && note.ratingType !== RATING_TYPES.workRelated);
 
   const renderStars = () => {
+    if (isBlacklisted) {
+      return (
+        <div
+          title="This member is logged as Blacklisted on the Interactions page"
+          style={{
+            display: "flex", alignItems: "center", gap: "8px", padding: "8px 14px", borderRadius: "10px",
+            backgroundColor: "#dc2626", border: "1px solid #b91c1c", color: "#fff",
+            boxShadow: "0 10px 24px rgba(15, 23, 42, 0.14)", fontWeight: 800, fontSize: "13px",
+            letterSpacing: "0.06em", textTransform: "uppercase",
+          }}
+        >
+          <span aria-hidden="true">⛔</span> Blacklisted
+        </div>
+      );
+    }
     return (
       <div
         style={{
@@ -220,6 +269,7 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
         ))}
         <span style={{ fontSize: "12px", fontWeight: "600", opacity: 0.95, color: "rgba(255,255,255,0.95)" }}>
           {ratingLabel}
+          {ratingSource && <span style={{ fontWeight: 500, opacity: 0.85 }}> · {ratingSource}</span>}
         </span>
       </div>
     );
@@ -276,7 +326,7 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
   const createNewRating = () => ({
     id: Date.now() + Math.random(),
     contactPerson: fullName,
-    ratingType: RATING_TYPES.workRelated,
+    ratingType: RATING_TYPES.boEmployee,
     ratedBy: "",
     workRating: 0,
     boRating: 0,
@@ -287,6 +337,7 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     referrerName: "",
     referrerMemberId: "",
     referrerSearch: "",
+    blacklisted: false,
   });
 
 
@@ -343,6 +394,8 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
             followUpDateRaw: data.followUpDate || null,
             loggedBy: data.loggedBy || "-",
             entryType: data.entryType || "note",
+            category: data.category || "",
+            blacklisted: data.blacklisted === true || (data.entryType === "rating" && data.category === "Blacklisted"),
             ratingType: data.ratingType || RATING_TYPES.notRated,
             ratedBy: data.ratedBy || "-",
             workRating: Number(data.workRating) || 0,
@@ -929,6 +982,8 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
         followUpDateRaw: data.followUpDate || null,
         loggedBy: data.loggedBy || "-",
         entryType: data.entryType || "note",
+        category: data.category || "",
+        blacklisted: data.blacklisted === true || (data.entryType === "rating" && data.category === "Blacklisted"),
         ratingType: data.ratingType || RATING_TYPES.notRated,
         ratedBy: data.ratedBy || "-",
         workRating: Number(data.workRating) || 0,
@@ -1007,13 +1062,24 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     return 0;
   };
   const SELECT_STARS_FIRST = "Please select a rating first (click 1 to 5 stars).";
+  const ADD_REMARKS_FIRST = "Please add remarks / feedback before saving the rating.";
+  // Remarks are required for every rating (BO employee or referrer, blacklisted or not).
+  const remarksGiven = (draft) => {
+    const text = draft.ratingType === RATING_TYPES.referrer ? draft.referrerRemarks : draft.boRemarks;
+    const value = String(text || "").trim();
+    return Boolean(value) && value !== "-";
+  };
 
   const handleSaveRating = async () => {
     if (!ratingDraft) return;
 
     const ratingType = ratingDraft.ratingType || RATING_TYPES.notRated;
-    if (!starsChosen({ ...ratingDraft, ratingType })) {
+    if (!ratingDraft.blacklisted && !starsChosen({ ...ratingDraft, ratingType })) {
       showToast(SELECT_STARS_FIRST, "error");
+      return;
+    }
+    if (!remarksGiven({ ...ratingDraft, ratingType })) {
+      showToast(ADD_REMARKS_FIRST, "error");
       return;
     }
     if (ratingType === RATING_TYPES.referrer) {
@@ -1041,6 +1107,10 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
         referrerName: String(ratingDraft.referrerName || "").trim() || "-",
         referrerType: ratingType === RATING_TYPES.referrer ? ratingDraft.referrerType || "" : "",
         referrerMemberId: ratingType === RATING_TYPES.referrer && ratingDraft.referrerType === REFERRER_TYPES.member ? ratingDraft.referrerMemberId || "" : "",
+        // Blacklisted: same "Blacklisted" category the Interactions page uses, so the
+        // member shows as Blacklisted in the header, the Member List and its filter.
+        blacklisted: !!ratingDraft.blacklisted,
+        ...(ratingDraft.blacklisted ? { category: "Blacklisted" } : {}),
         createdAt: serverTimestamp(),
         createdBy: "admin",
       });
@@ -1131,6 +1201,7 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
       referrerType: note.referrerType || "",
       referrerMemberId: note.referrerMemberId || "",
       referrerSearch: "",
+      blacklisted: note.blacklisted === true,
     });
     setConfirmDeleteRatingId(null);
   };
@@ -1146,8 +1217,12 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
 
   const saveEditRating = async () => {
     if (!editingRatingId || !editRatingDraft) return;
-    if (!starsChosen(editRatingDraft)) {
+    if (!editRatingDraft.blacklisted && !starsChosen(editRatingDraft)) {
       showToast(SELECT_STARS_FIRST, "error");
+      return;
+    }
+    if (!remarksGiven(editRatingDraft)) {
+      showToast(ADD_REMARKS_FIRST, "error");
       return;
     }
     if (editRatingDraft.ratingType === RATING_TYPES.referrer) {
@@ -1167,6 +1242,8 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
         referrerName: String(editRatingDraft.referrerName || "").trim() || "-",
         referrerType: editRatingDraft.ratingType === RATING_TYPES.referrer ? editRatingDraft.referrerType || "" : "",
         referrerMemberId: editRatingDraft.ratingType === RATING_TYPES.referrer && editRatingDraft.referrerType === REFERRER_TYPES.member ? editRatingDraft.referrerMemberId || "" : "",
+        blacklisted: !!editRatingDraft.blacklisted,
+        category: editRatingDraft.blacklisted ? "Blacklisted" : "",
       });
       showToast("Rating updated successfully!", "success");
       cancelEditRating();
@@ -1390,6 +1467,79 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
       </div>
     </div>
   );
+
+  // ---------- Rating form cards ----------
+  const starsFieldOf = (draft) => (draft.ratingType === RATING_TYPES.referrer ? "referrerRating" : "boRating");
+  const remarksFieldOf = (draft) => (draft.ratingType === RATING_TYPES.referrer ? "referrerRemarks" : "boRemarks");
+  const cardLabelStyle = { fontSize: "12px", fontWeight: 800, letterSpacing: "0.06em", textTransform: "uppercase", color: "#9ca3af" };
+  const renderBlacklistedBadge = (compact = false) => (
+    <span style={{
+      display: "inline-flex", alignItems: "center", gap: "8px", padding: compact ? "4px 10px" : "8px 16px", borderRadius: "8px",
+      background: "#dc2626", color: "#fff", fontWeight: 800, fontSize: compact ? "12px" : "14px", letterSpacing: "0.06em", textTransform: "uppercase",
+    }}>
+      ⛔ Blacklisted
+    </span>
+  );
+  // "RATING" card: big stars, always shown; ticking "Mark as blacklisted" only turns that button red.
+  const renderRatingCard = (draft, update, compact = false) => {
+    const field = starsFieldOf(draft);
+    const stars = Number(draft[field]) || 0;
+    const blacklisted = !!draft.blacklisted;
+    const toggleBlacklist = () => update("blacklisted", !blacklisted);
+    return (
+      <div style={{
+        padding: compact ? "10px 12px" : "14px 18px", borderRadius: "12px",
+        background: "#fafaf6", border: "1px solid #e7e9df",
+      }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap", marginBottom: compact ? "8px" : "10px" }}>
+          <span style={cardLabelStyle}>Rating</span>
+          <label style={{
+            display: "inline-flex", alignItems: "center", gap: "8px", padding: compact ? "4px 8px" : "6px 12px", borderRadius: "8px", cursor: "pointer",
+            border: blacklisted ? "1px solid #dc2626" : "1px solid #d1d5db", background: blacklisted ? "#dc2626" : "#fff",
+            color: blacklisted ? "#fff" : "#374151", fontSize: compact ? "12px" : "13.5px", fontWeight: 600, userSelect: "none",
+          }}>
+            <input type="checkbox" checked={blacklisted} onChange={toggleBlacklist} style={{ width: 15, height: 15, accentColor: "#7f1d1d", cursor: "pointer", margin: 0 }} />
+            {blacklisted ? "Blacklisted" : "Mark as blacklisted"}
+          </label>
+        </div>
+          <div style={{ display: "flex", alignItems: "center", gap: compact ? "4px" : "6px", flexWrap: "wrap" }}>
+            {[1, 2, 3, 4, 5].map((star) => (
+              <button
+                key={star}
+                type="button"
+                onClick={() => update(field, star)}
+                aria-label={`${star} star${star > 1 ? "s" : ""}`}
+                style={{
+                  border: "none", background: "none", padding: "0 2px", cursor: "pointer", lineHeight: 1,
+                  fontSize: compact ? "22px" : "30px", color: star <= stars ? "#f59e0b" : "#d1d5db",
+                }}
+              >
+                ★
+              </button>
+            ))}
+            <span style={{ marginLeft: "10px", fontSize: compact ? "12px" : "14px", fontWeight: 600, color: stars ? "#92400e" : "#9ca3af" }}>
+              {stars ? `${stars} / 5` : "Click a star"}
+            </span>
+          </div>
+      </div>
+    );
+  };
+  // "REMARKS / FEEDBACK" card
+  const renderRemarksCard = (draft, update, compact = false) => {
+    const field = remarksFieldOf(draft);
+    return (
+      <div style={{ padding: compact ? "10px 12px" : "14px 18px", borderRadius: "12px", background: "#fafaf6", border: "1px solid #e7e9df" }}>
+        <div style={{ ...cardLabelStyle, marginBottom: "8px" }}>Remarks / Feedback</div>
+        <textarea
+          value={draft[field] || ""}
+          onChange={(e) => update(field, e.target.value)}
+          placeholder="What went well, what needs to improve…"
+          rows={compact ? 2 : 4}
+          style={{ width: "100%", boxSizing: "border-box", padding: "10px 12px", borderRadius: "8px", border: "1px solid #e2e8f0", background: "#fff", resize: "vertical", fontSize: "14px" }}
+        />
+      </div>
+    );
+  };
 
   return (
     <>
@@ -2085,6 +2235,74 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
             {/* RATING TAB */}
             {activeTab === "rating" && (
               <div style={{ display: "flex", flexDirection: "column", gap: "40px" }}>
+                {/* Work Related Rating — from the client portal (clients joined API) */}
+                <div>
+                  <h3 style={{ margin: "0 0 14px", color: "#1f2937", fontSize: "18px" }}>
+                    Work Related Rating
+                  </h3>
+
+                  {clientWork.loading && <SkeletonLoader rows={2} />}
+
+                  {!clientWork.loading && clientWork.error && (
+                    <p style={{ color: "#b45309", fontSize: "13px", margin: 0 }}>
+                      Could not load client ratings right now. Please try again later.
+                    </p>
+                  )}
+
+                  {!clientWork.loading && !clientWork.error && clientWorkRatings.length === 0 && (
+                    <p style={{ textAlign: "center", color: "#9ca3af", fontStyle: "italic", padding: "24px 0", margin: 0 }}>
+                      This member has not joined any client project yet, so there is no work rating.
+                    </p>
+                  )}
+
+                  {!clientWork.loading && !clientWork.error && clientWorkRatings.length > 0 && (
+                    <div style={{ overflowX: "auto", borderRadius: "8px", boxShadow: "0 4px 6px -1px rgba(0,0,0,0.1)" }}>
+                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "14px" }}>
+                        <thead>
+                          <tr style={{ backgroundColor: "#0f766e", color: "white" }}>
+                            <th style={{ padding: "12px 16px", textAlign: "left", fontWeight: "600" }}>Client</th>
+                            <th style={{ padding: "12px 16px", textAlign: "left", fontWeight: "600" }}>Project</th>
+                            <th style={{ padding: "12px 16px", textAlign: "left", fontWeight: "600" }}>Rating</th>
+                            <th style={{ padding: "12px 16px", textAlign: "left", fontWeight: "600" }}>Remarks</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {clientWorkRatings.map((entry, index) => (
+                            <tr key={`${entry.client}-${entry.project}-${index}`} style={{ backgroundColor: index % 2 ? "#f9fafb" : "#ffffff", borderBottom: "1px solid #e5e7eb" }}>
+                              <td style={{ padding: "12px 16px" }}>{entry.client || "-"}</td>
+                              <td style={{ padding: "12px 16px" }}>{entry.project || "-"}</td>
+                              <td style={{ padding: "12px 16px" }}>
+                                {entry.rating?.blacklisted ? (
+                                  <span style={{ display: "inline-block", padding: "3px 10px", borderRadius: "6px", background: "#dc2626", color: "#fff", fontSize: "12px", fontWeight: 800, letterSpacing: "0.04em", textTransform: "uppercase" }}>
+                                    ⛔ Blacklisted
+                                  </span>
+                                ) : entry.rating ? (
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                                    {renderRatingStars(Math.round(entry.rating.stars), 16)}
+                                    <span style={{ color: "#475569", fontSize: "13px" }}>{entry.rating.stars}/5{entry.rating.label ? ` · ${entry.rating.label}` : ""}</span>
+                                  </span>
+                                ) : (
+                                  <span style={{ color: "#9ca3af", fontStyle: "italic" }}>Not rated yet</span>
+                                )}
+                              </td>
+                              <td style={{ padding: "12px 16px", color: "#475569" }}>
+                                {entry.rating?.comment || "-"}
+                                {(entry.rating?.ratedBy || entry.rating?.ratedAt) && (
+                                  <div style={{ fontSize: "12px", color: "#9ca3af" }}>
+                                    {entry.rating.ratedBy ? `by ${entry.rating.ratedBy}` : ""}
+                                    {entry.rating.ratedBy && entry.rating.ratedAt ? " · " : ""}
+                                    {entry.rating.ratedAt ? formatDateDDMMMYYYY(entry.rating.ratedAt) : ""}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
                 {/* Add New Rating */}
                 <div>
                   <h3 style={{ margin: "0 0 16px", color: "#1f2937", fontSize: "18px" }}>
@@ -2133,7 +2351,6 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
                               color: "black",
                             }}
                           >
-                            <option value={RATING_TYPES.workRelated}>Work Related</option>
                             <option value={RATING_TYPES.boEmployee}>BO Employee</option>
                             <option value={RATING_TYPES.referrer}>Referrer</option>
                           </select>
@@ -2199,105 +2416,20 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
                         )}
 
                         {ratingDraft.ratingType === RATING_TYPES.boEmployee && (
-                          <div>
-                            <div style={{ fontSize: "14px", fontWeight: "700", marginBottom: "10px", color: "#0f172a" }}>
-                              BO Employee Rating
-                            </div>
-                            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                              {[1, 2, 3, 4, 5].map((star) => (
-                                <button
-                                  key={star}
-                                  type="button"
-                                  onClick={() => updateRatingDraft("boRating", star)}
-                                  style={{
-                                    border: "1px solid #e2e8f0",
-                                    background: star <= Number(ratingDraft.boRating) ? "#fff7ed" : "#f8fafc",
-                                    borderRadius: "10px",
-                                    padding: "10px 14px",
-                                    cursor: "pointer",
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: "8px",
-                                    boxShadow: star <= Number(ratingDraft.boRating) ? "0 8px 18px rgba(245,158,11,0.12)" : "none",
-                                  }}
-                                >
-                                   <span style={{ color: star <= Number(ratingDraft.boRating) ? "#f59e0b" : "#cbd5e1", fontSize: "22px" }}>{"★"}</span>
-                                  <span style={{ fontWeight: "700", color: "#0f172a" }}>{star}</span>
-                                </button>
-                              ))}
-                            </div>
-                            <div style={{ marginTop: "10px", fontSize: "13px", color: "#475569" }}>
-                              Selected: {ratingDraft.boRating ? `${ratingDraft.boRating}/5` : "Not selected"}
-                            </div>
-                            <div style={{ marginTop: "14px" }}>
-                              <label style={{ fontSize: "13px", color: "#6b7280" }}>BO Remarks</label>
-                              <textarea
-                                value={ratingDraft.boRemarks}
-                                onChange={(e) => updateRatingDraft("boRemarks", e.target.value)}
-                                placeholder="Add remarks for BO employee rating..."
-                                rows="3"
-                                style={{
-                                  width: "100%",
-                                  padding: "12px",
-                                  borderRadius: "8px",
-                                  border: "1px solid #cbd5e1",
-                                  resize: "vertical",
-                                }}
-                              />
-                            </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+                            {renderRatingCard(ratingDraft, updateRatingDraft)}
+                            {renderRemarksCard(ratingDraft, updateRatingDraft)}
                           </div>
                         )}
 
                         {ratingDraft.ratingType === RATING_TYPES.referrer && (
-                          <div>
-                            <div style={{ fontSize: "14px", fontWeight: "700", marginBottom: "10px", color: "#0f172a" }}>
-                              Referrer Rating
-                            </div>
-                            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                              {[1, 2, 3, 4, 5].map((star) => (
-                                <button
-                                  key={star}
-                                  type="button"
-                                  onClick={() => updateRatingDraft("referrerRating", star)}
-                                  style={{
-                                    border: "1px solid #e2e8f0",
-                                    background: star <= Number(ratingDraft.referrerRating) ? "#fff7ed" : "#f8fafc",
-                                    borderRadius: "10px",
-                                    padding: "10px 14px",
-                                    cursor: "pointer",
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: "8px",
-                                  }}
-                                >
-                                   <span style={{ color: star <= Number(ratingDraft.referrerRating) ? "#f59e0b" : "#cbd5e1", fontSize: "22px" }}>{"★"}</span>
-                                  <span style={{ fontWeight: "700", color: "#0f172a" }}>{star}</span>
-                                </button>
-                              ))}
-                            </div>
-                            <div style={{ marginTop: "10px", fontSize: "13px", color: "#475569" }}>
-                              Selected: {ratingDraft.referrerRating ? `${ratingDraft.referrerRating}/5` : "Not selected"}
-                            </div>
-                            <div style={{ marginTop: "22px", paddingTop: "18px", borderTop: "1px dashed #e2e8f0" }}>
-                              <label style={{ display: "block", fontSize: "13px", fontWeight: 700, color: "#334155", marginBottom: "10px" }}>Referrer</label>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+                            {renderRatingCard(ratingDraft, updateRatingDraft)}
+                            <div style={{ padding: "14px 18px", borderRadius: "12px", background: "#fafaf6", border: "1px solid #e7e9df" }}>
+                              <div style={{ ...cardLabelStyle, marginBottom: "10px" }}>Referrer</div>
                               {renderReferrerPicker(ratingDraft, updateRatingDraft)}
                             </div>
-                            <div style={{ marginTop: "22px" }}>
-                              <label style={{ display: "block", fontSize: "13px", color: "#6b7280", marginBottom: "6px" }}>Referrer Remarks</label>
-                              <textarea
-                                value={ratingDraft.referrerRemarks}
-                                onChange={(e) => updateRatingDraft("referrerRemarks", e.target.value)}
-                                placeholder="Add remarks for the referrer..."
-                                rows="3"
-                                style={{
-                                  width: "100%",
-                                  padding: "12px",
-                                  borderRadius: "8px",
-                                  border: "1px solid #cbd5e1",
-                                  resize: "vertical",
-                                }}
-                              />
-                            </div>
+                            {renderRemarksCard(ratingDraft, updateRatingDraft)}
                           </div>
                         )}
                       </div>
@@ -2377,7 +2509,6 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
                                           onChange={(e) => updateEditRatingDraft("ratingType", e.target.value)}
                                           style={{ padding: "8px", borderRadius: "6px", border: "1px solid #99f6e0" }}
                                         >
-                                          <option value={RATING_TYPES.workRelated}>Work Related</option>
                                           <option value={RATING_TYPES.boEmployee}>BO Employee</option>
                                           <option value={RATING_TYPES.referrer}>Referrer</option>
                                         </select>
@@ -2387,27 +2518,15 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
 
                                         {editRatingDraft.ratingType === RATING_TYPES.boEmployee && (
                                           <>
-                                            {renderEditableStars(editRatingDraft.boRating, (star) => updateEditRatingDraft("boRating", star), 18)}
-                                            <textarea
-                                              value={editRatingDraft.boRemarks}
-                                              onChange={(e) => updateEditRatingDraft("boRemarks", e.target.value)}
-                                              placeholder="BO remarks..."
-                                              rows="2"
-                                              style={{ padding: "8px", borderRadius: "6px", border: "1px solid #99f6e0", resize: "vertical" }}
-                                            />
+                                            {renderRatingCard(editRatingDraft, updateEditRatingDraft, true)}
+                                            {renderRemarksCard(editRatingDraft, updateEditRatingDraft, true)}
                                           </>
                                         )}
 
                                         {editRatingDraft.ratingType === RATING_TYPES.referrer && (
                                           <>
-                                            {renderEditableStars(editRatingDraft.referrerRating, (star) => updateEditRatingDraft("referrerRating", star), 18)}
-                                            <textarea
-                                              value={editRatingDraft.referrerRemarks}
-                                              onChange={(e) => updateEditRatingDraft("referrerRemarks", e.target.value)}
-                                              placeholder="Referrer remarks..."
-                                              rows="2"
-                                              style={{ padding: "8px", borderRadius: "6px", border: "1px solid #99f6e0", resize: "vertical" }}
-                                            />
+                                            {renderRatingCard(editRatingDraft, updateEditRatingDraft, true)}
+                                            {renderRemarksCard(editRatingDraft, updateEditRatingDraft, true)}
                                           </>
                                         )}
                                       </div>
@@ -2437,9 +2556,15 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
                                           {getRatingTypeLabel(note.ratingType)}
                                         </div>
                                         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                                          {note.ratingType === RATING_TYPES.workRelated && renderRatingStars(Number(note.workRating), 16)}
-                                          {note.ratingType === RATING_TYPES.referrer && renderRatingStars(Number(note.referrerRating), 16)}
-                                          {note.ratingType === RATING_TYPES.boEmployee && renderRatingStars(Number(note.boRating), 16)}
+                                          {note.blacklisted ? (
+                                            renderBlacklistedBadge(true)
+                                          ) : (
+                                            <>
+                                              {note.ratingType === RATING_TYPES.workRelated && renderRatingStars(Number(note.workRating), 16)}
+                                              {note.ratingType === RATING_TYPES.referrer && renderRatingStars(Number(note.referrerRating), 16)}
+                                              {note.ratingType === RATING_TYPES.boEmployee && renderRatingStars(Number(note.boRating), 16)}
+                                            </>
+                                          )}
                                           {note.ratingType === RATING_TYPES.notRated && (
                                             <span style={{ fontSize: "13px", color: "#6b7280" }}>Not rated yet</span>
                                           )}

@@ -16,6 +16,8 @@ export const EMPTY_CLIENTS_JOINED = {
   clientNames: [],
   clientsByUserId: new Map(),
   clientsByPhone: new Map(),
+  workByUserId: new Map(),
+  workByPhone: new Map(),
 };
 
 export const phoneKey = (value) => {
@@ -43,6 +45,10 @@ async function fetchClientsJoined() {
   const clientNames = new Set((result.clients || []).map((client) => client.name).filter(Boolean));
   const clientsByUserId = new Map();
   const clientsByPhone = new Map();
+  // Work-related ratings: one entry per project a member joined, with the
+  // client's rating of them (null until the client rates).
+  const workByUserId = new Map();
+  const workByPhone = new Map();
 
   for (const project of result.projects || []) {
     if (project.title) titles.add(project.title);
@@ -52,6 +58,12 @@ async function fetchClientsJoined() {
     titles.add(member.project);
     addTo(projectsByUserId, member.userId, member.project);
     addTo(projectsByPhone, phoneKey(member.mobile), member.project);
+    if (member.status === "joined") {
+      const entry = { project: member.project, client: member.client || "", joinedOn: member.joinedOn || "", rating: member.rating || null };
+      const push = (map, key) => { if (key) map.set(key, [...(map.get(key) || []), entry]); };
+      push(workByUserId, member.userId);
+      push(workByPhone, phoneKey(member.mobile));
+    }
     if (member.client) {
       clientNames.add(member.client);
       addTo(clientsByUserId, member.userId, member.client);
@@ -66,6 +78,8 @@ async function fetchClientsJoined() {
     clientNames: Array.from(clientNames).sort((a, b) => a.localeCompare(b)),
     clientsByUserId,
     clientsByPhone,
+    workByUserId,
+    workByPhone,
   };
 }
 
@@ -97,4 +111,19 @@ export function clientsFor(member, data) {
   const byPhone = data.clientsByPhone.get(phoneKey(member.phone_number));
   if (!byId && !byPhone) return [];
   return Array.from(new Set([...(byId || []), ...(byPhone || [])]));
+}
+
+// Work-related ratings for a member from the client portal: one entry per
+// project joined — { project, client, joinedOn, rating: { stars, comment,
+// ratedBy, ratedAt } | null }. Matched by user id, then by mobile number.
+export function clientWorkRatingsFor(member, data) {
+  const byId = data.workByUserId?.get(member.id) || [];
+  const byPhone = data.workByPhone?.get(phoneKey(member.phone_number)) || [];
+  const seen = new Set();
+  return [...byId, ...byPhone].filter((entry) => {
+    const key = `${entry.project}|${entry.client}|${entry.joinedOn}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }

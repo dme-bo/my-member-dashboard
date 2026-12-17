@@ -301,8 +301,29 @@ export function renderDailyReportEmail({
   signOffName,
   signOffTitle,
   footerNote,
+  extraLinks = [], // [{ label, url }] shown as centred buttons below the tables, e.g. Escalate Report
 }) {
   const sectionsHtml = sections.map((section) => renderSection(section, dashboardUrl)).join("");
+
+  const extraLinksHtml = extraLinks.length
+    ? `
+    <tr>
+      <td align="center" style="padding:4px 0 24px 0;text-align:center;">
+        ${extraLinks
+          .map(
+            ({ label, url }) => `
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin:0 auto 10px auto;border-collapse:separate;">
+          <tr>
+            <td align="center" bgcolor="#c2d45e" style="background:#c2d45e;border-radius:8px;">
+              <a href="${escapeHtml(url)}" target="_blank" style="display:inline-block;padding:12px 28px;font-family:'Segoe UI',Arial,sans-serif;font-size:14px;font-weight:700;color:#243014;text-decoration:none;border-radius:8px;">${escapeHtml(label)}</a>
+            </td>
+          </tr>
+        </table>`
+          )
+          .join("")}
+      </td>
+    </tr>`
+    : "";
 
   const infoRow =
     managerName || dashboardUrl
@@ -331,6 +352,7 @@ export function renderDailyReportEmail({
     <tr>
       <td>${sectionsHtml}</td>
     </tr>
+    ${extraLinksHtml}
     <tr>
       <td style="padding:0 0 24px 0;font-size:12px;color:#000000;line-height:1.6;">
         For any queries, please connect with the ${escapeHtml(queryTeamLabel)} team.<br/><br/>

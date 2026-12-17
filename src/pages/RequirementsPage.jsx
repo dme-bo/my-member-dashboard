@@ -231,6 +231,10 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     const requested = new URLSearchParams(window.location.search).get("filter");
     return REQUIREMENTS_FILTERS.includes(requested) ? requested : "All";
   });
+  // ?status=open (report links) shows only open requirements, on top of ?filter=<type>.
+  const [openOnly, setOpenOnly] = useState(
+    () => (new URLSearchParams(window.location.search).get("status") || "").toLowerCase() === "open"
+  );
   const [requirementsSearchTerm, setRequirementsSearchTerm] = useState("");
   const { sort: reqSort, toggleSort: toggleReqSort } = useTableSort({ key: "postedOn", dir: "desc" });
   const [groupBy, setGroupBy] = useState(null);
@@ -414,7 +418,10 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
             logo = item.project_company_logo ?? null;
             postedOn = item.project_postedon ?? "—";
             benefits = item.project_benefit ?? null;
-            status = item.project_status === "Active" ? "active" : "completed";
+            // Live projects use status "Active" or "Open" (same rule as the daily/weekly report).
+            status = ["active", "open"].includes(String(item.project_status || "").trim().toLowerCase()) && item.project_isdraft !== true
+              ? "active"
+              : "completed";
             if (String(item.project_company || "").trim() === TCS_TEMP_STAFFING_COMPANY) {
               displayType = "tempstaffing";
             }
@@ -573,6 +580,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
   const filteredRequirements = useMemo(() => {
     let list = requirementsData;
     if (titleFilter.length) list = list.filter((r) => titleFilter.includes(r.title));
+    if (openOnly) list = list.filter((r) => r.status === "active");
     if (activeFilter === "All") return list;
     if (activeFilter === "Open") return list.filter((r) => r.status === "active");
     if (activeFilter === "Closed") return list.filter((r) => r.status === "completed");
@@ -580,7 +588,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     if (activeFilter === "Recruitment") return list.filter((r) => r.type === "job");
     if (activeFilter === "Temp Staffing") return list.filter((r) => r.type === "tempstaffing");
     return list;
-  }, [requirementsData, activeFilter, titleFilter]);
+  }, [requirementsData, activeFilter, titleFilter, openOnly]);
 
   /* FILTERED REQUIREMENTS FOR STATS (same logic) */
   const filteredStatsRequirements = filteredRequirements;
@@ -1342,6 +1350,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
               placeholder="Search by title, company, location..."
               chips={[
                 ...(activeFilter !== "All" ? [{ key: "filter", label: `Filter: ${activeFilter}`, onRemove: () => setActiveFilter("All") }] : []),
+                ...(openOnly ? [{ key: "openOnly", label: "Status: Open", onRemove: () => setOpenOnly(false) }] : []),
                 ...titleFilter.map((t) => ({ key: `title-${t}`, label: `Title: ${t}`, onRemove: () => { setTitleFilter((prev) => prev.filter((x) => x !== t)); setRequirementsCurrentPage(1); } })),
                 ...(groupBy ? [{ key: "groupBy", label: `Group: ${groupByLabel(REQUIREMENTS_GROUP_BY_OPTIONS, groupBy)}`, onRemove: () => setGroupBy(null) }] : []),
               ]}

@@ -137,7 +137,11 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
   const [selectedWorkshop, setSelectedWorkshop] = useState(null);
   const [loadingApplicants, setLoadingApplicants] = useState(false);
 
-  const [statusFilters, setStatusFilters] = useState([]);
+  // ?status=Upcoming (report link "Workshops (Active)") pre-selects that status.
+  const [statusFilters, setStatusFilters] = useState(() => {
+    const status = new URLSearchParams(window.location.search).get("status");
+    return status === "Upcoming" || status === "Completed" ? [status] : [];
+  });
   const [topicSearch, setTopicSearch] = useState("");
   // Report deep link (Workshop Posted): ?postedFrom=YYYY-MM-DD&postedTo=YYYY-MM-DD shows
   // only workshops whose workshop_postedon falls in that range.

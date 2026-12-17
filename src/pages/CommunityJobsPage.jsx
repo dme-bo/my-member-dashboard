@@ -130,7 +130,11 @@ export default function CommunityJobsPage() {
     const from = params.get("postedFrom") || params.get("postedOn");
     return from ? { from, to: params.get("postedTo") || from } : null;
   });
-  const [filters, setFilters] = useState({ orgType: [], status: [] });
+  // ?status=Open (report link "Community Jobs (Open)") pre-selects that status.
+  const [filters, setFilters] = useState(() => {
+    const status = new URLSearchParams(window.location.search).get("status");
+    return { orgType: [], status: status ? [status] : [] };
+  });
   const [groupBy, setGroupBy] = useState(null);
   const { collapsedGroups, toggleGroupCollapsed } = useCollapsedGroups(groupBy);
   const [kanbanView, setKanbanView] = useState("list");

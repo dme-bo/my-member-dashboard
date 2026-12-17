@@ -54,6 +54,7 @@ export default async function handler(req, res) {
     const todayStr = formatDate(new Date());
 
     const dashboardUrl = "https://my-member-dashboard.vercel.app/";
+    const extraLinks = [{ label: "Escalate Report", url: "https://hr.briskolive.com/escalations" }];
 
     const sections = [
       { title: "Members & Regional Partner Overview", table: report.overview },
@@ -68,7 +69,8 @@ export default async function handler(req, res) {
         ({ title, table }) =>
           `${title}\n${table.headers.join(" | ")}\n${table.rows.map((r) => r.map(cellText).join(" | ")).join("\n")}`
       )
-      .join("\n\n");
+      .join("\n\n") +
+      extraLinks.map(({ label, url }) => `\n\n${label}: ${url}`).join("");
 
     await getTransporter().sendMail({
       from: `Brisk Olive <${gmailUser}>`,
@@ -79,6 +81,7 @@ export default async function handler(req, res) {
         managerName: "Jainendra Kumar Sachan",
         dashboardUrl,
         sections,
+        extraLinks,
         queryTeamLabel: "Members",
         signOffName: "Jainendra Kumar Sachan",
         signOffTitle: "Members Manager",

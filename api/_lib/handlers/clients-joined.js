@@ -11,6 +11,30 @@ const LEADS_API_URL = "https://operations.briskolive.com/api/leads";
 
 const clean = (value) => String(value ?? "").trim();
 
+// The work-related rating a client gave a member on the portal. Passed on as
+// { stars, label, blacklisted, comment, ratedBy, ratedAt } (null when not rated).
+// Accepts a plain number or an object. A blacklisted member comes as
+// { stars: "blacklisted", blacklisted: true, label: "Blacklisted", ... }: kept with stars 0.
+const normalizeRating = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "object") {
+    const rawStars = value.rating ?? value.stars ?? value.value ?? value.score;
+    const blacklisted = value.blacklisted === true || /blacklist/i.test(String(rawStars ?? ""));
+    const stars = Number(rawStars);
+    if (!blacklisted && (!Number.isFinite(stars) || stars <= 0)) return null;
+    return {
+      stars: blacklisted ? 0 : stars,
+      blacklisted,
+      label: clean(value.label),
+      comment: clean(value.comment ?? value.remarks ?? value.feedback ?? value.review),
+      ratedBy: clean(value.ratedBy ?? value.rated_by ?? value.by),
+      ratedAt: clean(value.ratedAt ?? value.rated_at ?? value.ratedOn ?? value.rated_on ?? value.date),
+    };
+  }
+  const stars = Number(value);
+  return Number.isFinite(stars) && stars > 0 ? { stars, comment: "", ratedBy: "", ratedAt: "" } : null;
+};
+
 const firstText = (record, keys) => {
   for (const key of keys) {
     const value = clean(record?.[key]);
@@ -91,6 +115,8 @@ export default async function handler(req, res) {
             clientId,
             client: clientName,
             status,
+            joinedOn: clean(user.joinedOn),
+            rating: normalizeRating(user.rating),
           });
         }
       }
