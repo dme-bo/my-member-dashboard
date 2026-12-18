@@ -292,7 +292,10 @@ export function writeBatch() {
 
 const POLL_INTERVAL_MS = 10000;
 
-export function onSnapshot(ref, onNext, onError) {
+// options.intervalMs overrides the poll interval for collections that do not
+// need near-live updates (each poll re-reads the whole query).
+export function onSnapshot(ref, onNext, onError, options = {}) {
+  const intervalMs = Number(options.intervalMs) > 0 ? Number(options.intervalMs) : POLL_INTERVAL_MS;
   let cancelled = false;
   let inFlight = false;
 
@@ -314,7 +317,7 @@ export function onSnapshot(ref, onNext, onError) {
   };
 
   void tick();
-  const interval = setInterval(tick, POLL_INTERVAL_MS);
+  const interval = setInterval(tick, intervalMs);
 
   const onVisibilityChange = () => {
     if (!document.hidden) void tick();

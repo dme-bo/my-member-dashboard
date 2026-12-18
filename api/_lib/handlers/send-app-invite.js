@@ -142,8 +142,17 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, test: true, to: email });
     }
 
+    // A scheduled run with sending switched off only builds a dry-run list
+    // nobody reads, yet it scanned every member. Skip it; a manual ?dryRun=1
+    // call still works.
+    const fromCron = String(req.headers?.["user-agent"] || "").startsWith("vercel-cron");
+    if (!live && fromCron) {
+      return res.status(200).json({ ok: true, skipped: true, reason: "APP_INVITE_LIVE is not 'true'; scheduled dry run skipped to save Firestore reads." });
+    }
+
     const db = getAdminDb();
     const today = istDateKey();
+    const runRef = db.collection(RUNS).doc(today);
 
     // Cheap check first: later cron fires stop here once today's cap is used up,
     // without reading the whole users collection.
@@ -152,33 +161,52 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, dryRun, sentTodayBefore: sentToday, dailyLimit, sent: 0, stopReason: "daily-limit-reached" });
     }
 
-    const [usersSnap, logSnap] = await Promise.all([
-      db.collection("users").select(...EMAIL_KEYS).get(),
-      db.collection(LOG).select().get(),
-    ]);
-    const alreadyLogged = new Set(logSnap.docs.map((d) => d.id));
+    // The 3 cron fires each day share ONE scan of `users` + the log: the first
+    // run saves today's pending list on app_invite_runs/{today} (capped at the
+    // daily limit) and later runs carry on from it. Each send still claims its
+    // log doc first, so a stale entry is skipped, never emailed twice.
+    const runSnap = await runRef.get();
+    const savedQueue = runSnap.exists ? runSnap.data()?.scanQueue : null;
 
-    const seen = new Set();
-    const queue = [];
-    let blocked = 0;
-    let invalid = 0;
-    let alreadySent = 0;
-    for (const doc of usersSnap.docs) {
-      const data = doc.data() || {};
-      const raw = EMAIL_KEYS.map((k) => data[k]).find((v) => v !== undefined && v !== null && String(v).trim() !== "");
-      if (raw === undefined) continue;
-      const email = normalizeEmail(raw);
-      if (!email) { invalid += 1; continue; }
-      if (seen.has(email)) continue;
-      seen.add(email);
-      if (isBlockedDomain(email)) { blocked += 1; continue; }
-      if (alreadyLogged.has(logId(email))) { alreadySent += 1; continue; }
-      queue.push({ email, userId: doc.id });
+    let queue;
+    let scanStats;
+    if (Array.isArray(savedQueue)) {
+      queue = savedQueue;
+      scanStats = { ...(runSnap.data()?.scanStats || {}), reusedScan: true };
+    } else {
+      const [usersSnap, logSnap] = await Promise.all([
+        db.collection("users").select(...EMAIL_KEYS).get(),
+        db.collection(LOG).select().get(),
+      ]);
+      const alreadyLogged = new Set(logSnap.docs.map((d) => d.id));
+
+      const seen = new Set();
+      queue = [];
+      let blocked = 0;
+      let invalid = 0;
+      let alreadySent = 0;
+      for (const doc of usersSnap.docs) {
+        const data = doc.data() || {};
+        const raw = EMAIL_KEYS.map((k) => data[k]).find((v) => v !== undefined && v !== null && String(v).trim() !== "");
+        if (raw === undefined) continue;
+        const email = normalizeEmail(raw);
+        if (!email) { invalid += 1; continue; }
+        if (seen.has(email)) continue;
+        seen.add(email);
+        if (isBlockedDomain(email)) { blocked += 1; continue; }
+        if (alreadyLogged.has(logId(email))) { alreadySent += 1; continue; }
+        queue.push({ email, userId: doc.id });
+      }
+      scanStats = { users: usersSnap.size, uniqueEmails: seen.size, blockedDomain: blocked, invalid, alreadySent, pendingAtScan: queue.length };
+      queue = queue.slice(0, dailyLimit);
+      await runRef
+        .set({ date: today, scanQueue: queue, scanStats, scannedAt: FieldValue.serverTimestamp() }, { merge: true })
+        .catch((e) => console.error("app-invite scan save failed:", e));
     }
 
     const quotaLeft = Math.max(0, dailyLimit - sentToday);
     const batch = queue.slice(0, Math.min(quotaLeft, runLimit));
-    const stats = { users: usersSnap.size, uniqueEmails: seen.size, blockedDomain: blocked, invalid, alreadySent, pending: queue.length, sentTodayBefore: sentToday, dailyLimit };
+    const stats = { ...scanStats, pending: queue.length, sentTodayBefore: sentToday, dailyLimit };
 
     if (dryRun) {
       return res.status(200).json({ ok: true, dryRun: true, live, ...stats, wouldSend: batch.length, sample: batch.slice(0, 10).map((r) => r.email) });
@@ -189,6 +217,7 @@ export default async function handler(req, res) {
     let skipped = 0;
     let stopReason = "";
     const errors = [];
+    const released = []; // transient failures: kept for the next run
     let next = 0;
 
     const sendOne = async ({ email, userId }) => {
@@ -211,6 +240,7 @@ export default async function handler(req, res) {
         } else {
           // Transient/quota: release the claim so a later run retries this address.
           await ref.delete().catch(() => {});
+          released.push({ email, userId });
           if (isQuotaError(error)) stopReason = "gmail-quota";
         }
         failed += 1;
@@ -226,8 +256,10 @@ export default async function handler(req, res) {
     };
     await Promise.all(Array.from({ length: PARALLEL }, worker));
 
-    await db.collection(RUNS).doc(today).set(
-      { date: today, sent: FieldValue.increment(sent), failed: FieldValue.increment(failed), runs: FieldValue.increment(1), lastRunAt: FieldValue.serverTimestamp() },
+    // What is still to send today, for the next cron fire (see scanQueue above).
+    const scanQueue = [...released, ...batch.slice(next), ...queue.slice(batch.length)].slice(0, dailyLimit);
+    await runRef.set(
+      { date: today, scanQueue, sent: FieldValue.increment(sent), failed: FieldValue.increment(failed), runs: FieldValue.increment(1), lastRunAt: FieldValue.serverTimestamp() },
       { merge: true }
     ).catch((e) => console.error("app-invite run log failed:", e));
 

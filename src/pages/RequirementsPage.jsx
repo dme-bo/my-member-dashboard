@@ -209,7 +209,10 @@ const formatAllocationRange = ({ from, to }) => {
   return from === to ? `on ${fmt(from)}` : `${fmt(from)} – ${fmt(to)}`;
 };
 
-export default function RequirementsPage({ memberRecords: propMembers = [], membersLoading: propLoading = false }) {
+// How often the allocations list is re-read while this page is open.
+const ALLOCATIONS_POLL_MS = 5 * 60 * 1000;
+
+export default function RequirementsPage({ memberRecords: propMembers = [] }) {
   const [requirementsData, setRequirementsData] = useState([]);
   const [members, setMembers] = useState([]);
   const [filteredMembers, setFilteredMembers] = useState([]);
@@ -464,7 +467,10 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     fetchRequirements();
   }, []);
 
-  /* FETCH ALL ALLOCATIONS */
+  /* FETCH ALL ALLOCATIONS — re-checked every 5 minutes (was every 10s, which
+     re-read the whole collection six times a minute). Adding or removing an
+     allocation on this page bumps allocationsReloadKey so it shows at once. */
+  const [allocationsReloadKey, setAllocationsReloadKey] = useState(0);
   useEffect(() => {
     const unsubscribe = onSnapshot(collection(db, "allocations"), (snapshot) => {
       const allocs = snapshot.docs.map((doc) => ({
@@ -478,10 +484,10 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
         counts[alloc.jobId] = (counts[alloc.jobId] || 0) + 1;
       });
       setAllocatedCounts(counts);
-    });
+    }, undefined, { intervalMs: ALLOCATIONS_POLL_MS });
 
     return () => unsubscribe();
-  }, []);
+  }, [allocationsReloadKey]);
 
   /* ALLOCATED MEMBERS FOR SELECTED REQ — derived from allAllocations above,
      which already polls every allocation. A second onSnapshot here just for
@@ -492,42 +498,16 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
     return allAllocations.filter((alloc) => alloc.jobId === selectedReq.id);
   }, [allAllocations, selectedReq]);
 
-  /* FETCH MEMBERS — use pre-loaded data from App.jsx if available, otherwise fetch own copy */
+  /* MEMBERS — always the list App.jsx already loaded (and cached). This page
+     used to fall back to its own full, unfiltered read of every "users" doc
+     when that list was empty (e.g. right after a failed load), which cost
+     another ~18,700 reads and failed the same way anyway. The effect below
+     picks the list up as soon as App.jsx has it. */
   useEffect(() => {
     if (propMembers.length > 0) {
-      // Re-use already-loaded records: no extra Firebase read needed
       setMembers(propMembers);
       setFilteredMembers(propMembers);
-      return;
     }
-    if (propLoading) return; // parent is still loading, wait for the effect below
-
-    const fetchMembers = async () => {
-      try {
-        const q = query(collection(db, "users"));
-        const snapshot = await getDocs(q);
-        const membersList = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          name: doc.data().name || doc.data().displayName || `${doc.data().full_name || ""}`.trim() || "Unnamed",
-          email: doc.data().email || "—",
-          phone: doc.data().phone || doc.data().mobile || doc.data().phone_number || "—",
-          designation: doc.data().designation || doc.data().role || "—",
-          gender: doc.data().gender || "",
-          state: doc.data().state || "",
-          city: doc.data().city || "",
-          category: doc.data().category || doc.data().organization || "",
-          service: doc.data().service || "",
-          rank: doc.data().rank || "",
-          level: doc.data().level || "",
-          ...normalizeMemberRecord(doc.data()),
-        })).filter((member) => member.hasDisplayName !== false); // same rule as App.jsx: no empty / "No Name" display_name
-        setMembers(membersList);
-        setFilteredMembers(membersList);
-      } catch (err) {
-        console.error("Error fetching members:", err);
-      }
-    };
-    fetchMembers();
   }, []);
 
   // Sync when parent's progressive load brings in more members
@@ -2230,6 +2210,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                     });
 
                     await Promise.all(promises);
+                    setAllocationsReloadKey((key) => key + 1);
                     // No per-allocation email anymore — a single daily 4pm
                     // summary (api/send-allocation-summary.js) covers every
                     // allocation across Jobs/Projects/Temp Staffing instead.
@@ -2514,6 +2495,7 @@ export default function RequirementsPage({ memberRecords: propMembers = [], memb
                 onClick={async () => {
                   try {
                     await deleteDoc(doc(db, "allocations", allocationToDelete.allocationId));
+                    setAllocationsReloadKey((key) => key + 1);
                     showToast(
                       `${allocationToDelete.memberName} removed from ${allocationToDelete.requirementTitle}`,
                       "success"

@@ -4,7 +4,6 @@ import {
   collection,
   db,
   query,
-  onSnapshot,
   addDoc,
   getDocs,
   orderBy,
@@ -142,33 +141,42 @@ export default function TempStaffPage() {
     setTimeout(() => setToast({ show: false, message: "", type: "success" }), 4000);
   };
 
-  // Both listeners below poll a full collection every 10s (see firestoreClient.js's
-  // onSnapshot). Their queries don't depend on viewMode, so a ref (rather than a
+  // Both collections below are read ONCE per visit (plus on Refresh). They used
+  // to be polled every 10s, which re-read the whole collection six times a
+  // minute while the page was open and was a large share of the daily Firestore
+  // read quota. Their queries don't depend on viewMode, so a ref (rather than a
   // [viewMode] dependency) lets the "which tab is loading" check stay current
-  // without tearing down and resubscribing (== an extra full refetch of both
-  // collections) on every tab toggle.
+  // without refetching both collections on every tab toggle.
   const viewModeRef = useRef(viewMode);
   useEffect(() => {
     viewModeRef.current = viewMode;
   }, [viewMode]);
 
+  // Bumped by the Refresh button to re-read both collections on demand.
+  const [reloadKey, setReloadKey] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+
   // Fetch TCS Applications
   useEffect(() => {
-    const q = query(collection(db, "tcsusersmaster"));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
+    let cancelled = false;
+    getDocs(query(collection(db, "tcsusersmaster")))
+      .then((snapshot) => {
+        if (cancelled) return;
         const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data(), type: "application" }));
         setMembersData(data);
         if (viewModeRef.current === "applications") setLoading(false);
-      },
-      (err) => {
+      })
+      .catch((err) => {
         console.error("Firestore Error (applications):", err);
-        setLoading(false);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+        if (!cancelled) setLoading(false);
+      })
+      .finally(() => {
+        if (!cancelled) setRefreshing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
 
   // Applicants who applied through the member app to a projectsmaster posting
   // run by TCS — fetched once (not polled like the legacy collection above)
@@ -187,21 +195,27 @@ export default function TempStaffPage() {
 
   // Fetch Coordinators
   useEffect(() => {
-    const q = query(collection(db, "tcscoordinatorusersmaster"));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
+    let cancelled = false;
+    getDocs(query(collection(db, "tcscoordinatorusersmaster")))
+      .then((snapshot) => {
+        if (cancelled) return;
         const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data(), type: "coordinator" }));
         setCoordinatorsData(data);
         if (viewModeRef.current === "coordinators") setLoading(false);
-      },
-      (err) => {
+      })
+      .catch((err) => {
         console.error("Firestore Error (coordinators):", err);
-        setLoading(false);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
+
+  const handleRefresh = () => {
+    setRefreshing(true);
+    setReloadKey((key) => key + 1);
+  };
 
   // Current data
   const currentData = useMemo(
@@ -717,10 +731,22 @@ export default function TempStaffPage() {
             <h1>{viewMode === "applications" ? "TCS Applications" : "TCS Coordinators"}</h1>
             <span>{filteredAndSortedMembers.length.toLocaleString()} {viewMode === "applications" ? "Applications" : "Coordinators"}</span>
           </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button type="button" className="tcs-outline-btn" onClick={clearFilters}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /></svg>
             Reset Filters
           </button>
+          <button
+            type="button"
+            className="tcs-outline-btn"
+            onClick={handleRefresh}
+            disabled={refreshing}
+            title="Load the latest TCS data (the page no longer re-reads it automatically)"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7" /><path d="M21 4v5h-5" /></svg>
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+          </div>
         </div>
 
         <div className="tcs-controls-row">

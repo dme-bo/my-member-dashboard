@@ -171,6 +171,14 @@ export default async function handler(req, res) {
       return res.status(result.ok ? 200 : 502).json({ ok: result.ok, test: true, mode: config.mode, to: mobile, msg91: result.body, ...(logError ? { logError } : {}) });
     }
 
+    // A scheduled run with sending switched off can only produce a dry-run list
+    // nobody reads, yet it scanned every member (~18,700 Firestore reads a day).
+    // Skip it; a manual ?dryRun=1 call still works.
+    const fromCron = String(req.headers?.["user-agent"] || "").startsWith("vercel-cron");
+    if (!live && fromCron) {
+      return res.status(200).json({ ok: true, skipped: true, reason: "BIRTHDAY_SMS_LIVE is not 'true'; scheduled dry run skipped to save Firestore reads." });
+    }
+
     const todayKey = istDateKey();
     const today = istParts(new Date());
     const db = getAdminDb();
