@@ -1,5 +1,5 @@
 // src/pages/RecruitmentPage.jsx
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useCallback, Fragment } from "react";
 import {
   collection,
   db,
@@ -10,31 +10,204 @@ import {
   serverTimestamp,
   Timestamp,
 } from "../firestoreClient";
-import * as XLSX from "xlsx";
-import SkeletonLoader from "../components/SkeletonLoader";
+import TableLoadingSpinner from "../components/TableLoadingSpinner";
+import OdooSearchBar from "../components/OdooSearchBar";
+import OdooViewToolbar from "../components/OdooViewToolbar";
+import FavoritesMenu from "../components/FavoritesMenu";
+import FilterAccordionList from "../components/FilterAccordionList";
+import { loadJobsUsersMaster, loadJobApplicationRows, loadCandidateStatusRecords } from "../utils/applicationCache";
+import { formatDateDDMMMYYYY } from "../utils/dateFormat";
+import SelectionActionMenu from "../components/SelectionActionMenu";
+import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
+import SortArrow from "../components/SortArrow";
+import RecordPager from "../components/RecordPager";
+import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
+import useCollapsedGroups from '../hooks/useCollapsedGroups';
+
+// Sort values mirror what each table cell displays.
+const RECRUITMENT_SORT_ACCESSORS = {
+  full_name: (c) => (c.full_name || "").trim(),
+  contact_number: (c) => c.contact_number,
+  profile: (c) => c.profile,
+  city: (c) => c.city,
+  source: (c) => c.source,
+  stage_status: (c) => [c.application_stage, c.final_status].filter(Boolean).join(" "),
+};
+
+const RECRUITMENT_SORT_COLUMNS = [
+  { key: "full_name", label: "Full Name" },
+  { key: "contact_number", label: "Phone", num: true },
+  { key: "profile", label: "Profile" },
+  { key: "city", label: "City" },
+  { key: "source", label: "Source" },
+  { key: "stage_status", label: "Stage / Status" },
+];
+
+const RECRUITMENT_GROUP_BY_OPTIONS = [
+  { key: "city", label: "City" },
+  { key: "client", label: "Client" },
+  { key: "profile", label: "Profile" },
+  { key: "source", label: "Source" },
+  { key: "status", label: "Status" },
+];
+
+const kanbanChipStyle = { padding: "2px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569", fontSize: "10.5px", fontWeight: 600 };
+
+// Live screening/interview/offer status from the external recruitment tracker
+// (proxied through /api/candidate-status to keep its API key server-side),
+// matched back to jobsmaster applicants by userId. A failed/empty fetch just
+// means no candidate gets enriched — the rest of the page still works.
+//
+// The same userId can show up multiple times (one candidate applying to
+// several jobs), each tagged with its own jobId — matching by userId alone
+// would collapse those into a single status. Records that do carry a jobId
+// are keyed by the (userId, jobId) pair; byUserIdOnly is a best-effort
+// fallback for the records that come back with jobId: null.
+async function fetchExternalCandidateStatus() {
+  const byCompositeKey = new Map();
+  const byUserIdOnly = new Map();
+  try {
+    const records = await loadCandidateStatusRecords();
+    records.forEach((record) => {
+      if (!record?.userId) return;
+      if (record.jobId) {
+        byCompositeKey.set(`${record.userId}:${record.jobId}`, record);
+      } else {
+        byUserIdOnly.set(record.userId, record);
+      }
+    });
+  } catch (error) {
+    console.error("Error fetching external candidate status:", error);
+  }
+  return { byCompositeKey, byUserIdOnly };
+}
+
+// Color coding for the recruitment-tracker's finalStatus — the exact set of
+// values isn't fixed, so this buckets by keyword rather than an exact match list.
+const getFinalStatusColors = (status) => {
+  const normalized = String(status || "").toLowerCase();
+  if (!normalized) return { backgroundColor: "#f1f5f9", color: "#475569" };
+  if (/(backout|reject|fail|drop)/.test(normalized)) return { backgroundColor: "#fee2e2", color: "#991b1b" };
+  if (/(select|offer|join|hire)/.test(normalized)) return { backgroundColor: "#d1fae5", color: "#065f46" };
+  return { backgroundColor: "#e6eeb0", color: "#4a5a12" };
+};
+
+// Shared table cell for the Stage / Status column — stage and final status
+// both come from the external recruitment tracker (jobsmaster candidates
+// only); legacy jobsusersmaster candidates just show "-" unless they already
+// carry their own final_status from that collection.
+function StageStatusCell({ candidate }) {
+  if (!candidate.application_stage && !candidate.final_status) {
+    return <td className="rec-td">-</td>;
+  }
+  return (
+    <td className="rec-td">
+      <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+        {candidate.application_stage && (
+          <span style={{ fontSize: "11px", color: "#64748b" }}>{candidate.application_stage}</span>
+        )}
+        {candidate.final_status && (
+          <span
+            style={{
+              padding: "2px 10px",
+              borderRadius: "999px",
+              fontSize: "11px",
+              fontWeight: 700,
+              ...getFinalStatusColors(candidate.final_status),
+            }}
+          >
+            {candidate.final_status}
+          </span>
+        )}
+      </div>
+    </td>
+  );
+}
+
+function CandidateCard({ candidate, onClick }) {
+  return (
+    <div
+      onClick={onClick}
+      style={{
+        background: "#fff",
+        border: "1px solid #e2e8f0",
+        borderRadius: "10px",
+        padding: "12px 14px",
+        cursor: "pointer",
+        display: "flex",
+        flexDirection: "column",
+        gap: "6px",
+        boxShadow: "0 1px 2px rgba(0,0,0,0.04)",
+        overflow: "hidden",
+      }}
+    >
+      <div style={{ fontWeight: 700, fontSize: "14px", color: "#0f172a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {candidate.full_name || <em style={{ color: "#999" }}>No Name</em>}
+      </div>
+      <div style={{ fontSize: "12px", color: "#64748b" }}>{candidate.contact_number || "-"}</div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+        {candidate.profile && <span style={kanbanChipStyle}>{candidate.profile}</span>}
+        {candidate.city && <span style={kanbanChipStyle}>{candidate.city}</span>}
+        {candidate.source && <span style={kanbanChipStyle}>{candidate.source}</span>}
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+        {candidate.status && (
+          <span
+            style={{
+              padding: "2px 8px",
+              borderRadius: "999px",
+              fontSize: "10.5px",
+              fontWeight: 700,
+              backgroundColor: candidate.status === "Active" ? "#d1fae5" : "#fee2e2",
+              color: candidate.status === "Active" ? "#065f46" : "#991b1b",
+            }}
+          >
+            {candidate.status}
+          </span>
+        )}
+        {candidate.application_stage && <span style={kanbanChipStyle}>Stage: {candidate.application_stage}</span>}
+        {candidate.final_status && (
+          <span
+            style={{
+              padding: "2px 8px",
+              borderRadius: "999px",
+              fontSize: "10.5px",
+              fontWeight: 700,
+              ...getFinalStatusColors(candidate.final_status),
+            }}
+          >
+            {candidate.final_status}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function RecruitmentPage() {
   const [candidates, setCandidates] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [filters, setFilters] = useState({
-    city: "All",
-    client: "All",
-    profile: "All",
-    source: "All",
-    status: "All",
-  });
+  const [filters, setFilters] = useState({ city: [], client: [], profile: [], source: [], status: [] });
   const [searchTerm, setSearchTerm] = useState("");
-  const [filterSearchTerms, setFilterSearchTerms] = useState({
-    city: "",
-    client: "",
-    profile: "",
-    source: "",
-    status: "",
-  });
-  const [isFiltersOpen, setIsFiltersOpen] = useState(false);
-  const [openDropdown, setOpenDropdown] = useState(null); // Track which dropdown is open
+  const [groupBy, setGroupBy] = useState(null);
+  const [viewMode, setViewMode] = useState("list");
   const [currentPage, setCurrentPage] = useState(1);
+  // Default (key: null) keeps the existing A–Z by name, blank names last.
+  const { sort, toggleSort } = useTableSort({ key: null, dir: "asc" });
+  const handleSort = (key) => {
+    toggleSort(key);
+    setCurrentPage(1);
+  };
   const [rowsPerPage, setRowsPerPage] = useState(100);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [favorites, setFavorites] = useState(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("recruitment_favorites") || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Modal states
   const [selectedCandidate, setSelectedCandidate] = useState(null);
@@ -46,69 +219,64 @@ export default function RecruitmentPage() {
   const [notesLoading, setNotesLoading] = useState(false);
   const [toast, setToast] = useState({ show: false, message: "", type: "success" });
 
-  // Refs for click-outside detection
-  const filtersRef = useRef(null);
-
-  // Close dropdown when clicking outside
-  useEffect(() => {
-    const handleClickOutside = (event) => {
-      if (filtersRef.current && !filtersRef.current.contains(event.target)) {
-        setOpenDropdown(null);
-      }
-    };
-
-    if (openDropdown) {
-      document.addEventListener("mousedown", handleClickOutside);
-      return () => document.removeEventListener("mousedown", handleClickOutside);
-    }
-  }, [openDropdown]);
-
-  // Format Date Helper
-  const formatDateDDMMMYYYY = (dateInput) => {
-    if (!dateInput) return "-";
-    let date;
-    if (typeof dateInput === "string" && dateInput.includes("-")) {
-      date = new Date(dateInput + "T00:00:00");
-    } else if (dateInput.toDate) {
-      date = dateInput.toDate();
-    } else if (dateInput instanceof Date) {
-      date = dateInput;
-    } else {
-      return "-";
-    }
-    if (isNaN(date.getTime())) return "-";
-    return date.toLocaleDateString("en-GB", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    });
-  };
 
   const showToast = (message, type = "success") => {
     setToast({ show: true, message, type });
     setTimeout(() => setToast({ show: false, message: "", type: "success" }), 4000);
   };
 
-  // Fetch Candidates
+  // Fetch Candidates — legacy jobsusersmaster entries plus applicants who
+  // applied through the member app to a jobsmaster posting. The latter are
+  // additionally enriched with live screening/interview/offer status from the
+  // external recruitment tracker, matched by userId.
+  // The tracker feed is slow (~40 s upstream), so the table is shown as soon as
+  // the Firestore rows are in and the tracker statuses are merged in when they
+  // arrive. All three sources are cached (utils/applicationCache.js).
   useEffect(() => {
+    let cancelled = false;
     const fetchCandidates = async () => {
       try {
         setLoading(true);
-        const q = query(collection(db, "jobsusersmaster"), orderBy("created_time", "desc"));
-        const querySnapshot = await getDocs(q);
-        const data = querySnapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }));
-        setCandidates(data);
+        const [data, newFlowRows] = await Promise.all([
+          loadJobsUsersMaster(),
+          loadJobApplicationRows().catch((error) => {
+            console.error("Error fetching jobsmaster applications:", error);
+            return [];
+          }),
+        ]);
+        if (cancelled) return;
+        setCandidates([...data, ...newFlowRows]);
+        setLoading(false);
+
+        const { byCompositeKey, byUserIdOnly } = await fetchExternalCandidateStatus();
+        if (cancelled || (byCompositeKey.size === 0 && byUserIdOnly.size === 0)) return;
+        const enrichedNewFlowRows = newFlowRows.map((row) => {
+          const externalStatus =
+            byCompositeKey.get(`${row._uid}:${row._jobId}`) || byUserIdOnly.get(row._uid);
+          if (!externalStatus) return row;
+          return {
+            ...row,
+            final_status: externalStatus.finalStatus ?? row.final_status,
+            internal_interview_status: externalStatus.internalStatus ?? row.internal_interview_status,
+            external_interview_status: externalStatus.externalStatus ?? row.external_interview_status,
+            screening_status: externalStatus.screeningStatus,
+            offer_placement_status: externalStatus.offerPlacementStatus,
+            application_stage: externalStatus.stage,
+            external_application_id: externalStatus.applicationId,
+          };
+        });
+        setCandidates([...data, ...enrichedNewFlowRows]);
       } catch (error) {
         console.error("Error fetching candidates:", error);
-        alert("Failed to load candidates.");
+        if (!cancelled) alert("Failed to load candidates.");
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
     fetchCandidates();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Load interaction notes when "interaction" tab is selected
@@ -118,7 +286,12 @@ export default function RecruitmentPage() {
     const fetchNotes = async () => {
       setNotesLoading(true);
       try {
-        const interactionsRef = collection(db, "jobsusersmaster", selectedCandidate.id, "interactions");
+        // Applicants pulled in from jobsmaster are real members, so their notes
+        // live under users/{uid}/interactions — the same place MemberDetailModal
+        // reads/writes — instead of jobsusersmaster.
+        const interactionsRef = selectedCandidate._newFlow
+          ? collection(db, "users", selectedCandidate._uid, "interactions")
+          : collection(db, "jobsusersmaster", selectedCandidate.id, "interactions");
         const q = query(interactionsRef, orderBy("createdAt", "desc"));
         const snapshot = await getDocs(q);
 
@@ -127,11 +300,7 @@ export default function RecruitmentPage() {
           return {
             id: doc.id,
             date: data.createdAt
-              ? data.createdAt.toDate().toLocaleDateString("en-IN", {
-                  day: "2-digit",
-                  month: "short",
-                  year: "numeric",
-                })
+              ? formatDateDDMMMYYYY(data.createdAt)
               : "Unknown",
             contactPerson: data.contactPerson || selectedCandidate.full_name || "Candidate",
             notes: data.notes || "-",
@@ -166,7 +335,7 @@ export default function RecruitmentPage() {
           values.add(String(value).trim());
         }
       });
-      return ["All", ...Array.from(values).sort()];
+      return Array.from(values).sort();
     };
 
     return {
@@ -174,7 +343,7 @@ export default function RecruitmentPage() {
       clientOptions: extractValues("client"),
       profileOptions: extractValues("profile"),
       sourceOptions: extractValues("source"),
-      statusOptions: ["All", ...new Set(candidates.map((c) => c.status).filter(Boolean))].sort(),
+      statusOptions: Array.from(new Set(candidates.map((c) => c.status).filter(Boolean))).sort(),
     };
   }, [candidates]);
 
@@ -186,15 +355,18 @@ export default function RecruitmentPage() {
     status: statusOptions,
   };
   const filterKeys = ["city", "client", "profile", "source", "status"];
+  const filterLabels = { city: "City", client: "Client", profile: "Profile", source: "Source", status: "Status" };
 
   // Export to Excel function
-  const handleExportXLSX = () => {
-    if (filteredCandidates.length === 0) {
+  // Action → Export: only the ticked rows.
+  const handleExportSelected = async () => {
+    const rows = filteredCandidates.filter((c) => selectedIds.has(c.id));
+    if (rows.length === 0) {
       showToast("No data to export", "error");
       return;
     }
 
-    const dataToExport = filteredCandidates.map((candidate) => ({
+    const dataToExport = rows.map((candidate) => ({
       "Full Name": candidate.full_name || "-",
       "Phone": candidate.phone || "-",
       "Email": candidate.email || "-",
@@ -203,9 +375,12 @@ export default function RecruitmentPage() {
       "Source": candidate.source || "-",
       "Client": candidate.client || "-",
       "Status": candidate.status || "-",
+      "Stage": candidate.application_stage || "-",
+      "Final Status": candidate.final_status || "-",
       "Applied Date": formatDateDDMMMYYYY(candidate.created_time),
     }));
 
+    const XLSX = await import("xlsx");
     const worksheet = XLSX.utils.json_to_sheet(dataToExport);
     
     // Auto-size columns
@@ -243,31 +418,11 @@ export default function RecruitmentPage() {
   // typed into the detail modal's notes field — causing visible input lag.
   const filteredCandidates = useMemo(() => {
   let filteredCandidates = candidates.filter((c) => {
-    // Handle multi-select arrays
-    if (filters.city && filters.city !== "All") {
-      const cityValues = Array.isArray(filters.city) ? filters.city : [filters.city];
-      if (!cityValues.some(val => matchesFilter(c.city, val))) return false;
-    }
-    
-    if (filters.client && filters.client !== "All") {
-      const clientValues = Array.isArray(filters.client) ? filters.client : [filters.client];
-      if (!clientValues.some(val => matchesFilter(c.client, val))) return false;
-    }
-    
-    if (filters.profile && filters.profile !== "All") {
-      const profileValues = Array.isArray(filters.profile) ? filters.profile : [filters.profile];
-      if (!profileValues.some(val => matchesFilter(c.profile, val))) return false;
-    }
-    
-    if (filters.source && filters.source !== "All") {
-      const sourceValues = Array.isArray(filters.source) ? filters.source : [filters.source];
-      if (!sourceValues.some(val => matchesFilter(c.source, val))) return false;
-    }
-    
-    if (filters.status && filters.status !== "All") {
-      const statusValues = Array.isArray(filters.status) ? filters.status : [filters.status];
-      if (!statusValues.includes(c.status)) return false;
-    }
+    if (filters.city?.length && !filters.city.some((val) => matchesFilter(c.city, val))) return false;
+    if (filters.client?.length && !filters.client.some((val) => matchesFilter(c.client, val))) return false;
+    if (filters.profile?.length && !filters.profile.some((val) => matchesFilter(c.profile, val))) return false;
+    if (filters.source?.length && !filters.source.some((val) => matchesFilter(c.source, val))) return false;
+    if (filters.status?.length && !filters.status.includes(c.status)) return false;
 
     if (searchTerm.trim()) {
       const term = searchTerm.toLowerCase().trim();
@@ -293,8 +448,9 @@ export default function RecruitmentPage() {
     return nameA.toLowerCase().localeCompare(nameB.toLowerCase());
   });
 
-  return filteredCandidates;
-  }, [candidates, filters, searchTerm]);
+  // Column sort (header click) overrides the default name order above.
+  return sortRows(filteredCandidates, sort, RECRUITMENT_SORT_ACCESSORS);
+  }, [candidates, filters, searchTerm, sort]);
 
   // Pagination
   const totalItems = filteredCandidates.length;
@@ -303,15 +459,109 @@ export default function RecruitmentPage() {
     ? filteredCandidates
     : filteredCandidates.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage);
 
+  // Grouping is applied within the current page's rows (this page isn't
+  // virtualized, unlike Member List, so bypassing pagination for grouped/
+  // Kanban views isn't safe here with up to 5,000 rows-per-page).
+  const getGroupLabels = (candidate, key) => {
+    if (key === "status") {
+      const v = candidate.status;
+      return [v && String(v).trim() ? String(v).trim() : "Unspecified"];
+    }
+    const raw = candidate[key];
+    if (!raw) return ["Unspecified"];
+    const parts = String(raw).split(",").map((s) => s.trim()).filter(Boolean);
+    return parts.length ? parts : ["Unspecified"];
+  };
+
+  const groupedRows = useMemo(() => {
+    if (!groupBy) return null;
+    const groups = new Map();
+    for (const c of currentRows) {
+      for (const label of multiGroupLabels(c, groupBy, getGroupLabels)) {
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(c);
+      }
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [groupBy, currentRows]);
+
+  const { collapsedGroups, toggleGroupCollapsed } = useCollapsedGroups(groupBy);
+
+  const filterChips = [];
+  Object.entries(filters).forEach(([key, values]) => {
+    (values || []).forEach((v) => {
+      filterChips.push({
+        key: `${key}:${v}`,
+        label: v,
+        onRemove: () => setFilters((prev) => ({ ...prev, [key]: prev[key].filter((x) => x !== v) })),
+      });
+    });
+  });
+  if (groupBy) {
+    filterChips.push({ key: "groupby", label: `Group: ${groupByLabel(RECRUITMENT_GROUP_BY_OPTIONS, groupBy)}`, onRemove: () => setGroupBy(null) });
+  }
+
+  const advancedFiltersPanel = (
+    <>
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "10px" }}>
+        <button
+          onClick={() => setFilters({ city: [], client: [], profile: [], source: [], status: [] })}
+          style={{ padding: "6px 14px", background: "#c2d45e", color: "#243014", border: "none", borderRadius: "8px", fontSize: "12px", cursor: "pointer", fontWeight: "700" }}
+        >
+          Clear All
+        </button>
+      </div>
+      <FilterAccordionList
+        sections={filterKeys.map((key) => ({
+          key,
+          label: filterLabels[key],
+          options: options[key] || [],
+          selected: filters[key] || [],
+          onChange: (next) => {
+            setFilters((prev) => ({ ...prev, [key]: next }));
+            setCurrentPage(1);
+          },
+        }))}
+      />
+    </>
+  );
+
   // Modal Handlers
-  const openModal = (candidate) => {
+  const openModal = useCallback((candidate) => {
     setSelectedCandidate(candidate);
     setActiveTab("personal");
     setNewNotesList([]);
     setSavedNotes([]);
-  };
+  }, []);
 
   const closeModal = () => setSelectedCandidate(null);
+
+  // "‹ 1 of N ›" in the detail popup steps through the records in the order shown
+  // on screen: every filtered+sorted record across all pages, or — with Group By —
+  // the rows of this page's expanded groups, top to bottom (each record once).
+  const navList = useMemo(() => {
+    if (!groupedRows) return filteredCandidates;
+    const seen = new Set();
+    const list = [];
+    for (const { items } of nestGroups(groupedRows, collapsedGroups.has)) {
+      for (const c of items || []) {
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        list.push(c);
+      }
+    }
+    return list;
+  }, [groupedRows, collapsedGroups, filteredCandidates]);
+  const navIndex = useMemo(
+    () => (selectedCandidate ? navList.findIndex((c) => c.id === selectedCandidate.id) : -1),
+    [navList, selectedCandidate]
+  );
+  const showPrevCandidate = useCallback(() => {
+    if (navIndex > 0) openModal(navList[navIndex - 1]);
+  }, [navIndex, navList, openModal]);
+  const showNextCandidate = useCallback(() => {
+    if (navIndex >= 0 && navIndex < navList.length - 1) openModal(navList[navIndex + 1]);
+  }, [navIndex, navList, openModal]);
 
   // Notes Handlers
   const addNewNote = () => {
@@ -344,7 +594,9 @@ export default function RecruitmentPage() {
 
     setNotesLoading(true);
     try {
-      const ref = collection(db, "jobsusersmaster", selectedCandidate.id, "interactions");
+      const ref = selectedCandidate._newFlow
+        ? collection(db, "users", selectedCandidate._uid, "interactions")
+        : collection(db, "jobsusersmaster", selectedCandidate.id, "interactions");
       await Promise.all(
         valid.map((note) =>
           addDoc(ref, {
@@ -370,7 +622,7 @@ export default function RecruitmentPage() {
         return {
           id: doc.id,
           date: d.createdAt
-            ? d.createdAt.toDate().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+            ? formatDateDDMMMYYYY(d.createdAt)
             : "Unknown",
           contactPerson: d.contactPerson || selectedCandidate.full_name || "Candidate",
           notes: d.notes || "-",
@@ -387,263 +639,315 @@ export default function RecruitmentPage() {
     }
   };
 
-  if (loading) {
-    return <SkeletonLoader rows={8} fullPage label="Loading candidates…" />;
-  }
+
+  const emptyMessage =
+    searchTerm || Object.values(filters).some((v) => v.length)
+      ? "No candidates found matching your criteria"
+      : "No recruitment candidates registered yet";
+  const rangeStart = totalItems === 0 ? 0 : rowsPerPage === Infinity ? 1 : (currentPage - 1) * rowsPerPage + 1;
+  const rangeEnd = rowsPerPage === Infinity ? totalItems : Math.min(currentPage * rowsPerPage, totalItems);
+  const prevDisabled = currentPage === 1;
+  const nextDisabled = currentPage === totalPages || rowsPerPage === Infinity;
+  const allRowsSelected = currentRows.length > 0 && currentRows.every((c) => selectedIds.has(c.id));
+  const toggleSelectAll = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allRowsSelected) currentRows.forEach((c) => next.delete(c.id));
+      else currentRows.forEach((c) => next.add(c.id));
+      return next;
+    });
+  };
+  const toggleSelectOne = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const resetFilters = () => {
+    setFilters({ city: [], client: [], profile: [], source: [], status: [] });
+    setSearchTerm("");
+    setGroupBy(null);
+    setCurrentPage(1);
+  };
+  const persistFavorites = (next) => {
+    try {
+      localStorage.setItem("recruitment_favorites", JSON.stringify(next));
+    } catch {
+      /* storage unavailable */
+    }
+  };
+  const saveFavorite = (name) => {
+    const next = [...favorites, { id: `${Date.now()}`, name, filters, searchTerm, groupBy }];
+    setFavorites(next);
+    persistFavorites(next);
+  };
+  const applyFavorite = (fav) => {
+    setFilters({ city: [], client: [], profile: [], source: [], status: [], ...(fav.filters || {}) });
+    setSearchTerm(fav.searchTerm || "");
+    setGroupBy(fav.groupBy || null);
+    setCurrentPage(1);
+  };
+  const deleteFavorite = (id) => {
+    const next = favorites.filter((f) => f.id !== id);
+    setFavorites(next);
+    persistFavorites(next);
+  };
+
+  const renderRow = (c) => (
+    <tr key={c.id} className="rec-row" onClick={() => openModal(c)}>
+      <td className="rec-td" onClick={(e) => e.stopPropagation()}>
+        <input
+          className="rec-cb"
+          type="checkbox"
+          aria-label={`Select ${c.full_name || "candidate"}`}
+          checked={selectedIds.has(c.id)}
+          onChange={() => toggleSelectOne(c.id)}
+        />
+      </td>
+      <td className="rec-td">{c.full_name ? c.full_name : <em style={{ color: "#999" }}>No Name</em>}</td>
+      <td className="rec-td rec-num">{c.contact_number || "-"}</td>
+      <td className="rec-td">{c.profile || "-"}</td>
+      <td className="rec-td">{c.city || "-"}</td>
+      <td className="rec-td">{c.source || "-"}</td>
+      <StageStatusCell candidate={c} />
+    </tr>
+  );
 
   return (
-    <div className="member-list-page">
-      {/* Header Card with Search, Total Badge, Filters, Export */}
-      <div style={{ backgroundColor: "#fff", borderRadius: "12px", padding: "20px", marginBottom: "20px", boxShadow: "0 4px 6px rgba(0,0,0,0.06)" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "16px", marginBottom: isFiltersOpen ? "16px" : "0" }}>
-          {/* Search Input */}
-          <div style={{ position: "relative", flex: 1, maxWidth: "350px" }}>
-            <svg style={{ position: "absolute", left: "12px", top: "50%", transform: "translateY(-50%)", color: "#9ca3af", width: "16px", height: "16px" }} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.35-4.35"></path></svg>
-            <input
-              type="text"
-              placeholder="Search by name, phone, email..."
-              aria-label="Search candidates by name, phone, or email"
-              value={searchTerm}
-              onChange={(e) => {
-                setSearchTerm(e.target.value);
-                setCurrentPage(1);
-              }}
-              style={{
-                padding: "12px 14px 12px 40px",
-                width: "100%",
-                borderRadius: "8px",
-                border: "1px solid #d1d5db",
-                fontSize: "14px",
-                backgroundColor: "white",
-                color: "black",
-              }}
-              autoFocus
+    <div className="member-list-page rec-page page-fill">
+      <style>{`
+        .rec-page { padding: 0 !important; width: 100%; max-width: none; margin: 0; flex: 1; min-width: 0; min-height: calc(100vh - 64px); display: flex; flex-direction: column; box-sizing: border-box; background: #f4f6f9; color: #212529; }
+        .rec-header { background: #fff; padding: 32px 32px 16px; border-bottom: 1px solid #dde1e7; display: flex; flex-direction: column; gap: 16px; box-sizing: border-box; width: 100%; }
+        .rec-header > * { min-height: 34px; }
+        .rec-title-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+        .rec-title { display: flex; align-items: baseline; gap: 12px; }
+        .rec-title h1 { margin: 0; font-size: 28px; font-weight: 600; color: #111827; letter-spacing: -0.01em; }
+        .rec-title span { font-size: 14px; color: #64748b; font-weight: 400; }
+        .rec-outline-btn { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 11px; border: 1px solid #dde1e7; background: #fff; border-radius: 6px; font: inherit; font-size: 13px; color: #334155; cursor: pointer; white-space: nowrap; }
+        .rec-outline-btn:hover { background: #f6f8fa; }
+        .rec-primary-btn { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; border: 1px solid #2f4a22; background: #2f4a22; color: #fff; border-radius: 6px; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+        .rec-primary-btn:hover { background: #3d5e2c; }
+        .rec-controls-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .member-toolbar-group { border: 1px solid #dde1e7; border-left: none; border-radius: 6px; background: #fff; display: flex; align-items: stretch; margin-left: auto; }
+        .member-toolbar-group > div:first-child { gap: 0 !important; }
+        .member-toolbar-group button { border: none !important; border-left: 1px solid #dde1e7 !important; border-radius: 0 !important; height: 32px !important; }
+        .member-toolbar-group > div:first-child > div:first-child button { border-radius: 6px 0 0 6px !important; }
+        .member-toolbar-group > div:last-child button { border-radius: 0 6px 6px 0 !important; }
+        .rec-meta-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; min-height: 34px; }
+        .rec-meta-left, .rec-meta-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+        .rec-select { height: 30px; padding: 0 6px; border: 1px solid #dde1e7; border-radius: 6px; font: inherit; font-size: 12px; background: #fff; color: #334155; cursor: pointer; }
+        .rec-range { font-size: 13px; color: #111827; font-weight: 600; font-variant-numeric: tabular-nums; }
+        .rec-btn-group { display: flex; }
+        .rec-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border: 1px solid #dde1e7; background: #fff; color: #475569; cursor: pointer; padding: 0; }
+        .rec-icon-btn:disabled { color: #b8bec7; cursor: default; }
+        .rec-icon-btn:not(:disabled):hover { background: #f6f8fa; }
+        .rec-icon-btn.is-first { border-radius: 6px 0 0 6px; }
+        .rec-icon-btn.is-last { border-radius: 0 6px 6px 0; margin-left: -1px; }
+        .rec-icon-btn.is-active { background: #f1f6d6; color: #5f6f14; }
+        .rec-body { flex: 1; background: #fff; }
+        .rec-table-scroll { overflow: auto; max-height: 70vh; min-height: 400px; }
+        .rec-table { width: 100%; min-width: 980px; border-collapse: collapse; }
+        .rec-th { padding: 11px 12px; text-align: left; font-weight: 600; font-size: 14px; color: #212529; border-bottom: 2px solid #dee2e6; white-space: nowrap; background: #f4f5f0; position: sticky; top: 0; z-index: 2; }
+        .rec-td { padding: 9px 12px; border-top: 1px solid #e9ecef; font-size: 14px; color: #3c4047; white-space: nowrap; vertical-align: middle; }
+        .rec-num { text-align: left; font-variant-numeric: tabular-nums; }
+        .rec-row { cursor: pointer; }
+        .rec-row:nth-child(odd) { background: #f7f8fb; }
+        .rec-row:hover { background: #eef4fb; }
+        .rec-cb { width: 16px; height: 16px; margin: 0; accent-color: #c2d45e; cursor: pointer; vertical-align: middle; }
+        .rec-group-row { background: #eef2f7; }
+        .rec-group-row td { padding: 8px 12px; font-weight: 600; cursor: pointer; font-size: 14px; }
+        /* Match the Members Master List: outline buttons, blue table header, 49px rows. */
+        .rec-page { background: #fff; }
+        .rec-header { min-height: 0; border-bottom: none; }
+        .rec-header > * { min-height: 0; }
+        .rec-primary-btn { gap: 7px; padding: 0 11px; border: 1px solid #dde1e7; background: #fff; color: #334155; font-size: 13px; font-weight: 400; }
+        .rec-primary-btn:hover { background: #fff; }
+        .rec-meta-right { gap: 6px; flex-wrap: nowrap; }
+        .rec-range { margin: 0 2px; white-space: nowrap; }
+        .rec-icon-btn { border-radius: 6px !important; margin-left: 0 !important; }
+        .rec-icon-btn:disabled { background: #f8fafc; color: #cbd5e1; }
+        .rec-meta-right > div { gap: 6px; }
+        .rec-meta-right > div:has(.is-active) { gap: 0; background: #dde1e7; border: 1px solid #dde1e7; border-radius: 6px; overflow: hidden; margin-left: 2px; }
+        .rec-meta-right > div:has(.is-active) .rec-icon-btn { width: 36px; height: 34px; border: none; border-radius: 0 !important; color: #64748b; }
+        .rec-icon-btn.is-active { background: #f1f6d6; color: #5f6f14; }
+        .rec-table-scroll { border-top: 1px solid #dde1e7; }
+        .rec-th { height: 45px; padding: 0 10px; font-size: 13px; color: #243014; background: #c2d45e; border-bottom: none; }
+        .rec-td { height: 49px; padding: 0 10px; border-top: none; border-bottom: 1px solid #dde1e7; font-size: 13px; color: #64748b; }
+        .rec-td:nth-child(2) { font-weight: 500; color: #111827; }
+        .rec-row { background: #fff; }
+        .rec-row:nth-child(odd) { background: #f8fafc; }
+        .rec-row:hover { background: inherit; }
+        .rec-cb { width: 13px; height: 13px; }
+        .rec-th .rec-cb { width: 14px; height: 14px; accent-color: #ffffff; }
+        .rec-group-row td { height: 40px; padding: 0 12px; font-size: 13px; color: #334155; background: #f1f5f9; border-top: none; border-bottom: 1px solid #dde1e7; }
+        .rec-pill { background: #f1f6d6; color: #4a5a12; }
+        .rec-count-pill { display: inline-flex; align-items: center; height: 22px; padding: 0 10px; border-radius: 11px; background: #e3f1e3; color: #1f5c26; font-size: 12px; font-weight: 600; margin-left: 6px; }
+        .rec-empty { text-align: center; padding: 80px; color: #666; font-size: 16px; }
+        .rec-kanban { min-height: 400px; max-height: 70vh; overflow-y: auto; background: #fff; padding: 12px 32px; }
+      `}</style>
+
+      <div className="rec-header page-header-band">
+        <div className="rec-title-row">
+          <div className="rec-title">
+            <h1>Recruitment Applications</h1>
+            <span>{totalItems.toLocaleString()} Applications</span>
+          </div>
+          <button type="button" className="rec-outline-btn" onClick={resetFilters}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /></svg>
+            Reset Filters
+          </button>
+        </div>
+
+        <div className="rec-controls-row">
+          <OdooSearchBar
+            variant="boxed"
+            value={searchTerm}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setCurrentPage(1);
+            }}
+            placeholder="Search by name, phone, email..."
+            chips={filterChips}
+          />
+          <div className="member-toolbar-group">
+            <OdooViewToolbar
+              variant="boxed"
+              quickFilters={[]}
+              advancedContent={advancedFiltersPanel}
+              groupByOptions={RECRUITMENT_GROUP_BY_OPTIONS}
+              groupBy={groupBy}
+              onGroupByChange={setGroupBy}
+              showViewToggle={false}
+            />
+            <FavoritesMenu
+              favorites={favorites}
+              onApply={applyFavorite}
+              onDelete={deleteFavorite}
+              onSave={saveFavorite}
             />
           </div>
-
-          {/* Total Applications Badge */}
-          <span style={{ backgroundColor: "#dcfce7", color: "#166534", padding: "6px 14px", borderRadius: "20px", fontSize: "13px", fontWeight: "600", whiteSpace: "nowrap", marginLeft: "auto" }}>
-            Total Applications:- <strong>{loading ? "—" : totalItems}</strong>
-          </span>
-
-          {/* Filters Button */}
-          <button
-            onClick={() => setIsFiltersOpen(!isFiltersOpen)}
-            style={{
-              padding: "10px 20px",
-              backgroundColor: "white",
-              border: "1px solid #1976d2",
-              color: "#1976d2",
-              borderRadius: "8px",
-              cursor: "pointer",
-              fontWeight: "600",
-              fontSize: "14px",
-            }}
-          >
-            🔽 Filters
-          </button>
-
-          {/* Export Button */}
-          <button
-            onClick={handleExportXLSX}
-            style={{
-              padding: "10px 20px",
-              backgroundColor: "white",
-              border: "1px solid #1f2937",
-              color: "#1f2937",
-              borderRadius: "8px",
-              cursor: "pointer",
-              fontWeight: "600",
-              fontSize: "14px",
-            }}
-          >
-            ⬇️ Export
-          </button>
         </div>
 
-        {/* Inline Filters */}
-        {isFiltersOpen && (
-          <div ref={filtersRef} style={{ borderTop: "1px solid #e5e7eb", paddingTop: "16px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-              <strong style={{ fontSize: "14px", color: "#1f2937" }}>Filters</strong>
-              <button onClick={() => { setFilters({}); setOpenDropdown(null); }} style={{ padding: "6px 12px", backgroundColor: "#ef4444", color: "white", border: "none", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>Clear All</button>
+        <div className="rec-meta-row">
+          <SelectionActionMenu count={selectedIds.size} onExport={handleExportSelected} onClear={() => setSelectedIds(new Set())} />
+          <div className="rec-meta-left">
+          </div>
+          <div className="rec-meta-right">
+            <select
+              className="rec-select"
+              aria-label="Records per page"
+              value={rowsPerPage === Infinity ? "all" : rowsPerPage}
+              onChange={(e) => {
+                const val = e.target.value === "all" ? Infinity : Number(e.target.value);
+                setRowsPerPage(val);
+                setCurrentPage(1);
+              }}
+            >
+              <option value="all">All</option>
+              <option value={100}>100</option>
+              <option value={500}>500</option>
+              <option value={1000}>1000</option>
+              <option value={5000}>5000</option>
+            </select>
+            <span className="rec-range">
+              {rangeStart.toLocaleString()}–{rangeEnd.toLocaleString()} / {totalItems.toLocaleString()}
+            </span>
+            <div className="rec-btn-group">
+              <button type="button" className="rec-icon-btn is-first" aria-label="Previous page" disabled={prevDisabled} onClick={() => setCurrentPage((p) => p - 1)}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
+              </button>
+              <button type="button" className="rec-icon-btn is-last" aria-label="Next page" disabled={nextDisabled} onClick={() => setCurrentPage((p) => p + 1)}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+              </button>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "12px" }}>
-              {filterKeys.map(filterKey => {
-                const filterOptions = options[filterKey] || [];
-                const selectedValues = Array.isArray(filters[filterKey]) ? filters[filterKey] : (filters[filterKey] && filters[filterKey] !== "All" ? [filters[filterKey]] : []);
-                const searchTerm = filterSearchTerms[filterKey] || "";
-                const filteredOptions = filterOptions.filter(opt => opt.toLowerCase().includes(searchTerm.toLowerCase()));
-                const isDropdownOpen = openDropdown === filterKey;
-
-                return (
-                  <div key={filterKey} style={{ marginBottom: "8px" }}>
-                    <label style={{ display: "block", marginBottom: "6px", fontWeight: "600", fontSize: "12px", textTransform: "capitalize", color: "#374151" }}>{filterKey}</label>
-                    <div style={{ position: "relative" }}>
-                      <div
-                        onClick={() => setOpenDropdown(k => (k === filterKey ? null : filterKey))}
-                        style={{
-                          padding: "10px 12px",
-                          border: "1px solid #d1d5db",
-                          borderRadius: "6px",
-                          background: "#fff",
-                          cursor: "pointer",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          fontSize: "13px",
-                        }}
-                      >
-                        <span>{selectedValues.length > 0 ? selectedValues.join(", ") : "All"}</span>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ transform: isDropdownOpen ? "rotate(180deg)" : "rotate(0)", transition: "transform 0.2s" }}><path d="M6 9l6 6 6-6" /></svg>
-                      </div>
-                      {isDropdownOpen && (
-                        <div style={{ position: "absolute", top: "100%", left: 0, right: 0, background: "#fff", border: "1px solid #d1d5db", borderRadius: "6px", marginTop: "4px", zIndex: 200, maxHeight: "240px", overflow: "hidden", display: "flex", flexDirection: "column", boxShadow: "0 4px 12px rgba(0,0,0,0.1)" }}>
-                          <input autoFocus type="text" value={searchTerm} onChange={(e) => setFilterSearchTerms({ ...filterSearchTerms, [filterKey]: e.target.value })} placeholder="Search..." style={{ padding: "8px 10px", borderBottom: "1px solid #eee", outline: "none", fontSize: "12px" }} />
-                          <div style={{ maxHeight: "180px", overflowY: "auto" }}>
-                            {filteredOptions.length === 0 ? <div style={{ padding: "8px 10px", color: "#9ca3af", fontSize: "12px" }}>No options</div> : filteredOptions.map(o => (
-                              <div key={o} onClick={() => { if (selectedValues.includes(o)) { setFilters(prev => ({ ...prev, [filterKey]: selectedValues.filter(v => v !== o).length === 0 ? undefined : selectedValues.filter(v => v !== o) })); } else { setFilters(prev => ({ ...prev, [filterKey]: [...selectedValues, o] })); } setCurrentPage(1); }} style={{ padding: "8px 10px", cursor: "pointer", background: selectedValues.includes(o) ? "#eff6ff" : "transparent", display: "flex", justifyContent: "space-between", fontSize: "12px" }}><span>{o}</span>{selectedValues.includes(o) && <span style={{ color: "#10b981", fontWeight: "700" }}>✓</span>}</div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="rec-btn-group">
+              <button type="button" className={`rec-icon-btn is-first${viewMode === "list" ? " is-active" : ""}`} aria-label="List view" aria-pressed={viewMode === "list"} onClick={() => setViewMode("list")}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+              </button>
+              <button type="button" className={`rec-icon-btn is-last${viewMode === "kanban" ? " is-active" : ""}`} aria-label="Kanban view" aria-pressed={viewMode === "kanban"} onClick={() => setViewMode("kanban")}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="4" width="4" height="16" /><rect x="10" y="4" width="4" height="10" /><rect x="16" y="4" width="4" height="13" /></svg>
+              </button>
             </div>
           </div>
-        )}
+        </div>
       </div>
 
-      <div className="content-with-sidebar">
-        <div className="table-container">
-          <>
-              <div
-                style={{
-                  height: "70vh",
-                  minHeight: "400px",
-                  overflowY: "auto",
-                  border: "1px solid #eee",
-                  borderRadius: "8px",
-                  background: "#fff",
-                }}
-              >
-                <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed" }}>
-                  <colgroup>
-                    <col style={{ width: "25%" }} />
-                    <col style={{ width: "25%" }} />
-                    <col style={{ width: "15%" }} />
-                    <col style={{ width: "15%" }} />
-                    <col style={{ width: "10%" }} />
-                  </colgroup>
-                  <thead style={{ position: "sticky", top: 0, background: "#f9f9f9", zIndex: 10 }}>
-                    <tr>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>Full Name</th>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>Phone</th>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>Profile</th>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>City</th>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>Source</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {currentRows.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan="5"
-                          style={{ textAlign: "center", padding: "80px", color: "#666", fontSize: "18px" }}
-                        >
-                          {searchTerm || Object.keys(filters).length > 0
-                            ? "No candidates found matching your criteria"
-                            : "No recruitment candidates registered yet"}
+      <div className="rec-body page-fill-mid">
+        {loading ? (
+          <TableLoadingSpinner label="Loading candidates…" />
+        ) : viewMode === "kanban" ? (
+          <div className="rec-kanban page-fill-scroll">
+            {currentRows.length === 0 ? (
+              <div className="rec-empty">{emptyMessage}</div>
+            ) : groupedRows ? (
+              nestGroups(groupedRows, collapsedGroups.has).map(({ key: label, label: groupTitle, level: groupLevel, count: groupCount, open: groupOpen, items: rows }) => (
+                <div key={label} style={{ marginBottom: "12px" }}>
+                  <div
+                    onClick={() => toggleGroupCollapsed(label)}
+                    style={{ display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px", background: "#eef2f7", borderRadius: "8px", cursor: "pointer", fontWeight: 600 }}
+                  >
+                    {groupLevel > 0 && <span style={{ display: "inline-block", width: groupLevel * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", transform: !groupOpen ? "rotate(-90deg)" : "none" }}>▾</span>
+                    {groupTitle} <span className="rec-count-pill">{groupCount}</span>
+                  </div>
+                  {!!rows && (
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px", marginTop: "10px" }}>
+                      {(rows || []).map((c) => (
+                        <CandidateCard key={c.id} candidate={c} onClick={() => openModal(c)} />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))
+            ) : (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px" }}>
+                {currentRows.map((c) => (
+                  <CandidateCard key={c.id} candidate={c} onClick={() => openModal(c)} />
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="rec-table-scroll page-fill-scroll">
+            <table className="rec-table">
+              <thead>
+                <tr>
+                  <th className="rec-th" style={{ width: "36px" }}>
+                    <input className="rec-cb" type="checkbox" aria-label="Select all applications" checked={allRowsSelected} onChange={toggleSelectAll} />
+                  </th>
+                  {RECRUITMENT_SORT_COLUMNS.map(({ key, label, num }) => (
+                    <th key={key} className={`rec-th${num ? " rec-num" : ""}`} {...sortHeaderProps(key, sort, handleSort)}>
+                      {label}
+                      <SortArrow active={sort.key === key} dir={sort.dir} />
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {currentRows.length === 0 ? (
+                  <tr>
+                    <td colSpan="7" className="rec-empty">{emptyMessage}</td>
+                  </tr>
+                ) : groupedRows ? (
+                  nestGroups(groupedRows, collapsedGroups.has).map(({ key: label, label: groupTitle, level: groupLevel, count: groupCount, open: groupOpen, items: rows }) => (
+                    <Fragment key={label}>
+                      <tr className="rec-group-row">
+                        <td colSpan={7} onClick={() => toggleGroupCollapsed(label)}>
+                          {groupLevel > 0 && <span style={{ display: "inline-block", width: groupLevel * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", marginRight: "8px", transform: !groupOpen ? "rotate(-90deg)" : "none" }}>▾</span>
+                          {groupTitle} <span className="rec-count-pill">{groupCount}</span>
                         </td>
                       </tr>
-                    ) : (
-                      currentRows.map((c) => (
-                        <tr
-                          key={c.id}
-                          onClick={() => openModal(c)}
-                          style={{ cursor: "pointer", borderBottom: "1px solid #eee" }}
-                        >
-                          <td style={{ padding: "12px" }}>
-                            {c.full_name ? c.full_name : <em style={{ color: "#999" }}>No Name</em>}
-                          </td>
-                          <td style={{ padding: "12px" }}>{c.contact_number || "-"}</td>
-                          <td style={{ padding: "12px" }}>{c.profile || "-"}</td>
-                          <td style={{ padding: "12px" }}>{c.city || "-"}</td>
-                          <td style={{ padding: "12px" }}>{c.source || "-"}</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Pagination */}
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  padding: "20px 10px",
-                  flexWrap: "wrap",
-                  gap: "15px",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center" }}>
-                  <span style={{ marginRight: "10px" }}>Rows per page:</span>
-                  <select
-                    value={rowsPerPage === Infinity ? "all" : rowsPerPage}
-                    onChange={(e) => {
-                      const val = e.target.value === "all" ? Infinity : Number(e.target.value);
-                      setRowsPerPage(val);
-                      setCurrentPage(1);
-                    }}
-                    style={{ padding: "6px 10px", borderRadius: "4px", border: "1px solid #ccc" }}
-                  >
-                    <option value="all">All</option>
-                    <option value={100}>100</option>
-                    <option value={500}>500</option>
-                    <option value={1000}>1000</option>
-                    <option value={5000}>5000</option>
-                  </select>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: "15px" }}>
-                  <button
-                    disabled={currentPage === 1}
-                    onClick={() => setCurrentPage((p) => p - 1)}
-                    style={{
-                      padding: "8px 14px",
-                      background: "#1976d2",
-                      color: "#fff",
-                      border: "none",
-                      borderRadius: "4px",
-                      opacity: currentPage === 1 ? 0.5 : 1,
-                    }}
-                  >
-                    ‹ Previous
-                  </button>
-                  <span>
-                    Page {currentPage} of {totalPages || 1}
-                  </span>
-                  <button
-                    disabled={currentPage === totalPages || rowsPerPage === Infinity}
-                    onClick={() => setCurrentPage((p) => p + 1)}
-                    style={{
-                      padding: "8px 14px",
-                      background: "#1976d2",
-                      color: "#fff",
-                      border: "none",
-                      borderRadius: "4px",
-                      opacity: currentPage === totalPages || rowsPerPage === Infinity ? 0.5 : 1,
-                    }}
-                  >
-                    Next ›
-                  </button>
-                </div>
-              </div>
-          </>
-        </div>
+                      {!!rows && (rows || []).map(renderRow)}
+                    </Fragment>
+                  ))
+                ) : (
+                  currentRows.map(renderRow)
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* MODAL - Fixed Size */}
@@ -711,8 +1015,8 @@ export default function RecruitmentPage() {
                 style={{
                   padding: "24px",
                   borderBottom: "1px solid #eee",
-                  backgroundColor: "#1976d2",
-                  color: "#fff",
+                  backgroundColor: "#c2d45e",
+                  color: "#243014",
                   display: "flex",
                   alignItems: "center",
                   flexShrink: 0,
@@ -726,12 +1030,15 @@ export default function RecruitmentPage() {
                     Phone: {selectedCandidate.contact_number || "-"} | Profile: {selectedCandidate.profile || "-"}
                   </p>
                 </div>
-                <button
-                  onClick={closeModal}
-                  style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
-                >
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
+                  <RecordPager index={navIndex} total={navList.length} onPrev={showPrevCandidate} onNext={showNextCandidate} />
+                  <button
+                    onClick={closeModal}
+                    style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
 
               {/* Tabs */}
@@ -745,8 +1052,8 @@ export default function RecruitmentPage() {
                       border: "none",
                       background: "none",
                       fontWeight: activeTab === tab ? "600" : "400",
-                      color: activeTab === tab ? "#1976d2" : "#666",
-                      borderBottom: activeTab === tab ? "3px solid #1976d2" : "none",
+                      color: activeTab === tab ? "#c2d45e" : "#666",
+                      borderBottom: activeTab === tab ? "3px solid #c2d45e" : "none",
                       cursor: "pointer",
                     }}
                   >
@@ -805,8 +1112,8 @@ export default function RecruitmentPage() {
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Client</td><td>{selectedCandidate.client || "-"}</td></tr>
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Job Location</td><td>{selectedCandidate.job_location || "-"}</td></tr>
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Details / Remarks</td><td>{selectedCandidate.details || selectedCandidate.remarks || "-"}</td></tr>
-                      <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>CV Link</td><td>{selectedCandidate.cv_link ? <a href={selectedCandidate.cv_link} target="_blank" rel="noopener noreferrer" style={{ color: "#1976d2" }}>Open CV</a> : "-"}</td></tr>
-                      <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>ERP Link</td><td>{selectedCandidate.erp_link ? <a href={selectedCandidate.erp_link} target="_blank" rel="noopener noreferrer" style={{ color: "#1976d2" }}>Open ERP</a> : "-"}</td></tr>
+                      <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>CV Link</td><td>{selectedCandidate.cv_link ? <a href={selectedCandidate.cv_link} target="_blank" rel="noopener noreferrer" style={{ color: "#5f6f14" }}>Open CV</a> : "-"}</td></tr>
+                      <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>ERP Link</td><td>{selectedCandidate.erp_link ? <a href={selectedCandidate.erp_link} target="_blank" rel="noopener noreferrer" style={{ color: "#5f6f14" }}>Open ERP</a> : "-"}</td></tr>
                     </tbody>
                   </table>
                 )}
@@ -834,6 +1141,14 @@ export default function RecruitmentPage() {
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Internal Interview Status</td><td>{selectedCandidate.internal_interview_status || "-"}</td></tr>
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>External Interview</td><td>{selectedCandidate.external_interview || "-"}</td></tr>
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>External Interview Status</td><td>{selectedCandidate.external_interview_status || "-"}</td></tr>
+                      {selectedCandidate._newFlow && (
+                        <>
+                          <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Application Stage</td><td>{selectedCandidate.application_stage || "-"}</td></tr>
+                          <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Screening Status</td><td>{selectedCandidate.screening_status || "-"}</td></tr>
+                          <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Offer / Placement Status</td><td>{selectedCandidate.offer_placement_status || "-"}</td></tr>
+                          <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>External Application ID</td><td>{selectedCandidate.external_application_id || "-"}</td></tr>
+                        </>
+                      )}
                     </tbody>
                   </table>
                 )}
@@ -847,8 +1162,8 @@ export default function RecruitmentPage() {
                         <h3 style={{ margin: 0, color: "#1f2937", fontSize: "18px" }}>Add New Interaction Notes</h3>
                         <button onClick={addNewNote} disabled={notesLoading} style={{
                           padding: "10px 20px",
-                          backgroundColor: "#2563eb",
-                          color: "white",
+                          backgroundColor: "#c2d45e",
+                          color: "#243014",
                           border: "none",
                           borderRadius: "6px",
                           fontWeight: "500",
@@ -879,8 +1194,8 @@ export default function RecruitmentPage() {
                                 <div style={{ flex: 1 }}>
                                   <label style={{ fontSize: "13px", color: "#6b7280" }}>Candidate Name</label>
                                   <input type="text" value={note.contactPerson} readOnly style={{
-                                    width: "100%", padding: "10px", borderRadius: "6px", border: "1px solid #3b82f6",
-                                    backgroundColor: "#eff6ff", fontWeight: "500", color: "#1976d2",
+                                    width: "100%", padding: "10px", borderRadius: "6px", border: "1px solid #c2d45e",
+                                    backgroundColor: "#f1f6d6", fontWeight: "500", color: "#5f6f14",
                                   }} />
                                 </div>
                                 <div style={{ flex: 2 }}>
@@ -954,7 +1269,7 @@ export default function RecruitmentPage() {
                         <div style={{ overflowX: "auto", borderRadius: "8px", boxShadow: "0 4px 6px -1px rgba(0,0,0,0.1)" }}>
                           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "14px" }}>
                             <thead>
-                              <tr style={{ backgroundColor: "#2563eb", color: "white" }}>
+                              <tr style={{ backgroundColor: "#c2d45e", color: "#243014" }}>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Date</th>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Candidate Name</th>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Notes</th>
@@ -987,8 +1302,8 @@ export default function RecruitmentPage() {
                   onClick={closeModal}
                   style={{
                     padding: "10px 24px",
-                    background: "#1976d2",
-                    color: "#fff",
+                    background: "#c2d45e",
+                    color: "#243014",
                     border: "none",
                     borderRadius: "6px",
                     fontSize: "16px",

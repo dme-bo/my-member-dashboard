@@ -1,48 +1,66 @@
 // src/pages/DashboardPage.jsx
-import { useState, useEffect, useMemo, useRef } from 'react';
-import {
-  FaUsers,
-  FaClock,
-  FaUserPlus,
-  FaCalendarAlt,
-} from 'react-icons/fa';
-import { Pie, Bar } from 'react-chartjs-2';
+import { useState, useEffect, useMemo, lazy, Suspense } from 'react';
+import { Bar } from 'react-chartjs-2';
 import 'chart.js/auto';
 import ChartDataLabels from 'chartjs-plugin-datalabels';
 import { Chart } from 'react-google-charts';
-import DatePicker from 'react-datepicker';
-import 'react-datepicker/dist/react-datepicker.css';
-import DualRangeSlider from '../components/DualRangeSlider';
-import SkeletonLoader from '../components/SkeletonLoader';
-import MultiSelectDropdown from '../components/MultiSelectDropdown';
+import TableLoadingSpinner from '../components/TableLoadingSpinner';
+import OdooSearchBar from '../components/OdooSearchBar';
+import OdooViewToolbar from '../components/OdooViewToolbar';
+import FavoritesMenu from '../components/FavoritesMenu';
+import useMemberFilters, { MEMBER_GROUP_BY_OPTIONS, getGroupLabels } from '../hooks/useMemberFilters';
+import RegistrationTrend from '../components/RegistrationTrend';
+import * as ReactWindow from 'react-window';
+import useDebouncedValue from '../hooks/useDebouncedValue';
 import { parseMemberDate } from '../utils/memberFields';
+import { formatDateDDMMMYYYY } from '../utils/dateFormat';
+import { collection, db, getDocs } from '../firestoreClient';
+import { multiGroupLabels, groupByLabel } from '../utils/multiGroup';
 
-const PIE_CHART_OPTIONS = {
-  responsive: true,
-  maintainAspectRatio: false,
-  plugins: {
-    legend: { position: 'right', labels: { font: { size: 14 } } },
-    tooltip: {
-      callbacks: {
-        label: (context) => {
-          const value = context.raw || 0;
-          const total = context.dataset.data.reduce((a, b) => a + b, 0);
-          const percentage = total ? ((value / total) * 100).toFixed(1) + '%' : '0%';
-          return `${context.label}: ${value} (${percentage})`;
-        },
-      },
-    },
-    datalabels: {
-      color: '#fff',
-      font: { weight: 'bold', size: 16 },
-      formatter: (value, context) => {
-        const total = context.dataset.data.reduce((a, b) => a + b, 0);
-        const percentage = Math.round((value / total) * 100);
-        return percentage >= 8 ? `${percentage}%` : '';
-      },
-    },
-  },
-};
+// Finance analytics are only needed once the Finance tab is opened.
+const FinanceAnalytics = lazy(() => import('../components/FinanceAnalytics'));
+
+const REQUIREMENT_TYPE_FILTERS = [
+  { key: 'All', label: 'All' },
+  { key: 'Job', label: 'Jobs' },
+  { key: 'Project', label: 'Projects' },
+  { key: 'TCS', label: 'TCS (Temp Staff)' },
+];
+
+const REQUIREMENT_TYPE_LABELS = { Job: 'Job', Project: 'Project', TCS: 'TCS' };
+
+// The raw-data view can hold every member (~14k rows), so it is virtualized:
+// only the rows on screen are in the DOM.
+const RawDataList = ReactWindow.FixedSizeList;
+const RAW_DATA_ROW_HEIGHT = 46;
+
+function RawDataRow({ index, style, data }) {
+  const { rows, labelsByMember, onRowClick } = data;
+  const member = rows[index];
+  const appliedFor = (labelsByMember.get(member.id) || []).join('; ') || '-';
+  return (
+    <div
+      className={`raw-data-row${onRowClick ? ' clickable' : ''}`}
+      style={style}
+      onClick={onRowClick ? () => onRowClick(member) : undefined}
+    >
+      <div title={member.full_name || ''}>{member.full_name || '-'}</div>
+      <div>{member.phone_number || member.phone || '-'}</div>
+      <div title={member.email || ''}>{member.email || '-'}</div>
+      <div title={member.category || ''}>{member.category || '-'}</div>
+      <div title={member.service || ''}>{member.service || '-'}</div>
+      <div title={member.rank || ''}>{member.rank || '-'}</div>
+      <div title={member.city || ''}>{member.city || '-'}</div>
+      <div title={member.state || ''}>{member.state || '-'}</div>
+      <div title={appliedFor}>{appliedFor}</div>
+    </div>
+  );
+}
+
+// Matches a member's phone against a tcscoordinatorusersmaster doc id (that
+// collection keys documents by a plain 10-digit number) regardless of
+// +91/91/0 prefixing on the member's own stored value.
+const last10Digits = (value) => String(value || '').replace(/\D/g, '').slice(-10);
 
 const BAR_CHART_OPTIONS = {
   responsive: true,
@@ -69,35 +87,112 @@ const BAR_CHART_OPTIONS = {
   layout: { padding: { top: 30 } },
 };
 
+const SINGLE_BAR_COLORS = Array(15).fill('#c2d45e');
+const makePct =(total) => (value) => (total ? ((value / total) * 100).toFixed(1) : '0.0');
+
+// Horizontal bars: service / rank names are long, and a ranked list reads
+// best top-to-bottom with the count and share at the end of each bar.
+const createDistributionBarOptions = (total) => {
+  const pct = makePct(total);
+  return {
+    responsive: true,
+    maintainAspectRatio: false,
+    indexAxis: 'y',
+    plugins: {
+      legend: { display: false },
+      tooltip: {
+        callbacks: { label: (context) => `${context.label}: ${context.raw} members (${pct(context.raw)}%)` },
+      },
+      datalabels: {
+        color: '#000',
+        anchor: 'end',
+        align: 'end',
+        clip: false,
+        font: { weight: 'bold', size: 11 },
+        formatter: (value) => (value > 0 ? `${value} (${pct(value)}%)` : ''),
+      },
+    },
+    scales: {
+      x: { beginAtZero: true, ticks: { precision: 0 }, grace: '40%' },
+      y: { ticks: { autoSkip: false }, grid: { display: false } },
+    },
+    layout: { padding: { right: 12 } },
+  };
+};
+
 const CHART_DATALABELS_PLUGINS = [ChartDataLabels];
 
-export default function DashboardPage({ memberRecords = [], membersLoading = false }) {
+const pctText = (value, total) => (total ? `${((value / total) * 100).toFixed(1)}%` : '0%');
+
+// Ranked horizontal bars with the count and the share of the total.
+function BarList({ entries, total, color }) {
+  const max = entries.length ? Math.max(...entries.map(([, value]) => value)) : 1;
+  return (
+    <ul className="bo-bars">
+      {entries.map(([label, value]) => (
+        <li key={label} className="bo-bar" title={`${label}: ${value.toLocaleString()} (${pctText(value, total)})`}>
+          <span className="bo-bar-label">{label}</span>
+          <span className="bo-bar-track">
+            <span className="bo-bar-fill" style={{ width: `${Math.max((value / max) * 100, 0.8)}%`, background: color }} />
+          </span>
+          <span className="bo-bar-val">
+            {value.toLocaleString()} <small>{pctText(value, total)}</small>
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const BO_PRIMARY = '#c2d45e';
+const BO_ACCENT = '#c98a2e';
+const BO_MUTED = '#9aa39a';
+const TYPE_PILL_CLASS = { job: 'bo-t-job', tcs: 'bo-t-tcs', project: 'bo-t-proj' };
+
+export default function DashboardPage({ memberRecords = [], membersLoading = false, onMemberClick }) {
+  const [dashboardView, setDashboardView] = useState('members'); // 'members' | 'finance'
   const [members, setMembers] = useState(memberRecords);
   const [loading, setLoading] = useState(membersLoading);
 
-  const [categoryFilter, setCategoryFilter] = useState([]);
-  const [serviceFilter, setServiceFilter] = useState([]);
-  const [rankFilter, setRankFilter] = useState([]);
-  const [stateFilter, setStateFilter] = useState([]);
-  const [cityFilter, setCityFilter] = useState([]);
-  const [retirementFilter, setRetirementFilter] = useState('All');
-  const [ageRange, setAgeRange] = useState([0, 100]);
-  const [registrationDateFrom, setRegistrationDateFrom] = useState('');
-  const [registrationDateTo, setRegistrationDateTo] = useState('');
+  const [showAllRanks, setShowAllRanks] = useState(false);
+  const [showAllRequirements, setShowAllRequirements] = useState(false);
+  const [tcsCoordinatorOnly, setTcsCoordinatorOnly] = useState(false);
+  const [tcsCoordinatorPhones, setTcsCoordinatorPhones] = useState(() => new Set());
+  const [requirementTypeFilter, setRequirementTypeFilter] = useState('All');
+  const [rawDataView, setRawDataView] = useState(null); // { title, subtitle, rows }
+  const [rawDataSearch, setRawDataSearch] = useState('');
 
-  const toDatePickerValue = (value) => {
-    if (!value) return null;
-    const parsed = new Date(`${value}T00:00:00`);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
-  };
+  // Escape closes the raw-data view.
+  useEffect(() => {
+    if (!rawDataView) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setRawDataView(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [rawDataView]);
 
-  const toDateInputValue = (date) => {
-    if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '';
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  };
+  // Fetched once — tcscoordinatorusersmaster is a small, separate roster (not
+  // part of the users/memberRecords collection), keyed by phone number, so
+  // matching a member to it is a phone lookup rather than a field on the member.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const snapshot = await getDocs(collection(db, 'tcscoordinatorusersmaster'));
+        const phones = new Set();
+        snapshot.docs.forEach((docSnap) => {
+          if (docSnap.data()?.coordinator_type === 'TCS Coordinator') phones.add(docSnap.id);
+        });
+        if (!cancelled) setTcsCoordinatorPhones(phones);
+      } catch (error) {
+        console.error('Error loading TCS coordinators:', error);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // ────────────────────────────────────────────────
   useEffect(() => {
@@ -110,64 +205,28 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     setLoading(membersLoading);
   }, [membersLoading]);
 
-  // Filter options logic (unchanged) ────────────────────────────────────────────────
-  const filterOptions = useMemo(() => {
-    const categories = [...new Set(members.map((m) => m.category).filter(Boolean))].sort();
-    const states = [...new Set(members.map((m) => m.state).filter(Boolean))].sort();
-
-    return { categories, states };
-  }, [members]);
-
-  const availableServices = useMemo(() => {
-    let filtered = members;
-    if (categoryFilter.length) {
-      filtered = filtered.filter((m) => categoryFilter.includes(m.category));
-    }
-    const serviceCounts = filtered.reduce((acc, m) => {
-      const s = m.service;
-      if (s) acc[s] = (acc[s] || 0) + 1;
-      return acc;
-    }, {});
-    return Object.keys(serviceCounts)
-      .sort((a, b) => serviceCounts[b] - serviceCounts[a])
-      .slice(0, 30);
-  }, [members, categoryFilter]);
-
-  const availableRanks = useMemo(() => {
-    let filtered = members;
-    if (categoryFilter.length) filtered = filtered.filter((m) => categoryFilter.includes(m.category));
-    if (serviceFilter.length) filtered = filtered.filter((m) => serviceFilter.includes(m.service));
-
-    const rankCounts = filtered.reduce((acc, m) => {
-      const r = m.rank;
-      if (r) acc[r] = (acc[r] || 0) + 1;
-      return acc;
-    }, {});
-    return Object.keys(rankCounts)
-      .sort((a, b) => rankCounts[b] - rankCounts[a])
-      .slice(0, 25);
-  }, [members, categoryFilter, serviceFilter]);
-
-  const availableCities = useMemo(() => {
-    let filtered = members;
-    if (stateFilter.length) {
-      filtered = filtered.filter((m) => stateFilter.includes(m.state));
-    }
-    return [...new Set(filtered.map((m) => m.city).filter(Boolean))].sort();
-  }, [members, stateFilter]);
-
-  const ageBounds = useMemo(() => {
-    const ages = members.map((member) => member.age_years).filter((age) => Number.isFinite(age));
-    if (ages.length === 0) return { min: 0, max: 100 };
-    const min = Math.max(0, Math.floor(Math.min(...ages)));
-    const max = Math.max(min, Math.ceil(Math.max(...ages)));
-    return { min, max };
-  }, [members]);
-
-  useEffect(() => { setServiceFilter([]); }, [categoryFilter]);
-  useEffect(() => { setRankFilter([]); }, [serviceFilter, categoryFilter]);
-  useEffect(() => { setCityFilter([]); }, [stateFilter]);
-  useEffect(() => { setAgeRange([ageBounds.min, ageBounds.max]); }, [ageBounds.min, ageBounds.max]);
+  // Search / Filters / Group By / Favorites come from the same hook the
+  // Members list uses, so the dashboard filters members identically.
+  const {
+    searchTerm,
+    setSearchTerm,
+    groupBy,
+    setGroupBy,
+    filterOptions,
+    filteredMembers: hookFilteredMembers,
+    filteredMembersNoDateRange: hookFilteredNoDateRange,
+    registrationDateFrom,
+    registrationDateTo,
+    quickFilters: hookQuickFilters,
+    filterChips: hookFilterChips,
+    advancedFiltersPanel,
+    favorites,
+    applyFavorite,
+    deleteFavorite,
+    saveCurrentAsFavorite,
+    clearFilters,
+    requirementData,
+  } = useMemberFilters(members);
 
   const parseDateBoundary = (value, endOfDay = false) => {
     if (!value) return null;
@@ -175,58 +234,202 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     return Number.isNaN(boundary.getTime()) ? null : boundary;
   };
 
-  // Pass 1: filter by everything EXCEPT date range (used by registration analytics)
-  const filteredMembersNoDateRange = useMemo(() => {
-    return members.filter((member) => {
-      if (categoryFilter.length && !categoryFilter.includes(member.category)) return false;
-      if (serviceFilter.length && !serviceFilter.includes(member.service)) return false;
-      if (rankFilter.length && !rankFilter.includes(member.rank)) return false;
-      if (stateFilter.length && !stateFilter.includes(member.state)) return false;
-      if (cityFilter.length && !cityFilter.includes(member.city)) return false;
-      if (retirementFilter !== 'All' && member.retirement_status !== retirementFilter) return false;
-      const age = member.age_years;
-      const ageFilterActive = ageRange[0] > ageBounds.min || ageRange[1] < ageBounds.max;
-      if (ageFilterActive) {
-        if (!Number.isFinite(age)) return false;
-        if (age < ageRange[0] || age > ageRange[1]) return false;
-      }
-      return true;
+  // TCS Coordinator is dashboard-only (a phone lookup against a separate roster),
+  // so it is applied on top of the shared filter result.
+  const filteredMembersNoDateRange = useMemo(
+    () => (tcsCoordinatorOnly ? hookFilteredNoDateRange.filter((member) => tcsCoordinatorPhones.has(last10Digits(member.phone))) : hookFilteredNoDateRange),
+    [hookFilteredNoDateRange, tcsCoordinatorOnly, tcsCoordinatorPhones]
+  );
+  const filteredMembers = useMemo(
+    () => (tcsCoordinatorOnly ? hookFilteredMembers.filter((member) => tcsCoordinatorPhones.has(last10Digits(member.phone))) : hookFilteredMembers),
+    [hookFilteredMembers, tcsCoordinatorOnly, tcsCoordinatorPhones]
+  );
+
+  const quickFilters = useMemo(
+    () => [
+      ...hookQuickFilters,
+      {
+        key: 'tcs-coordinator',
+        label: 'TCS Coordinator',
+        active: tcsCoordinatorOnly,
+        startGroup: true,
+        onToggle: () => setTcsCoordinatorOnly((prev) => !prev),
+      },
+    ],
+    [hookQuickFilters, tcsCoordinatorOnly]
+  );
+
+  const filterChips = useMemo(
+    () =>
+      tcsCoordinatorOnly
+        ? [...hookFilterChips, { key: 'tcs-coordinator', label: 'TCS Coordinator', onRemove: () => setTcsCoordinatorOnly(false) }]
+        : hookFilterChips,
+    [hookFilterChips, tcsCoordinatorOnly]
+  );
+
+  // Applicants — everything below respects the dashboard filters above, so a
+  // block's count is "applicants among the members currently in view".
+  const memberById = useMemo(() => {
+    const map = new Map();
+    for (const member of members) map.set(member.id, member);
+    return map;
+  }, [members]);
+
+  const filteredIdSet = useMemo(() => new Set(filteredMembers.map((member) => member.id)), [filteredMembers]);
+
+  // The Date Range filters members by REGISTRATION date everywhere else, but for
+  // applicants the question is "who applied in this window" - someone who
+  // registered months ago and applied yesterday must still show up. So when a
+  // date range is set, applicants are matched on their application date
+  // (applied_at) among members passing the other dashboard filters, and the
+  // registration-date cut is not applied to them.
+  const applicationRange = useMemo(
+    () => ({
+      from: parseDateBoundary(registrationDateFrom, false)?.getTime() ?? null,
+      to: parseDateBoundary(registrationDateTo, true)?.getTime() ?? null,
+    }),
+    [registrationDateFrom, registrationDateTo]
+  );
+  const applicationRangeActive = applicationRange.from !== null || applicationRange.to !== null;
+
+  const applicantMemberSet = useMemo(
+    () => (applicationRangeActive ? new Set(filteredMembersNoDateRange.map((member) => member.id)) : filteredIdSet),
+    [applicationRangeActive, filteredMembersNoDateRange, filteredIdSet]
+  );
+
+  // Per requirement: applicant ids that are in view (and, with a date range
+  // set, applied inside it).
+  const requirementApplicantsInView = useMemo(
+    () =>
+      requirementData.requirements.map((requirement) => {
+        const ids = new Set();
+        requirement.memberIds.forEach((id) => {
+          if (!applicantMemberSet.has(id)) return;
+          if (applicationRangeActive) {
+            const appliedMs = requirement.appliedAt?.get(id);
+            if (appliedMs == null) return;
+            if (applicationRange.from !== null && appliedMs < applicationRange.from) return;
+            if (applicationRange.to !== null && appliedMs > applicationRange.to) return;
+          }
+          ids.add(id);
+        });
+        return { requirement, ids };
+      }),
+    [requirementData, applicantMemberSet, applicationRangeActive, applicationRange]
+  );
+
+  const appliedInViewIds = useMemo(() => {
+    const all = new Set();
+    requirementApplicantsInView.forEach(({ ids }) => ids.forEach((id) => all.add(id)));
+    return all;
+  }, [requirementApplicantsInView]);
+
+  const appliedMemberCount = appliedInViewIds.size;
+
+  const requirementBlocks = useMemo(() => {
+    return requirementApplicantsInView
+      .map(({ requirement, ids }) => ({ ...requirement, count: ids.size, activeMemberIds: ids }))
+      .filter((block) => block.count > 0)
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [requirementApplicantsInView]);
+
+  const visibleRequirementBlocks = useMemo(
+    () =>
+      requirementTypeFilter === 'All'
+        ? requirementBlocks
+        : requirementBlocks.filter((block) => block.type === requirementTypeFilter),
+    [requirementBlocks, requirementTypeFilter]
+  );
+
+  // Opens the raw member rows behind a block. Rows are the applicants that are
+  // also inside the current dashboard filters, so the table always adds up to
+  // the number shown on the block.
+  const openRawDataRows = (title, subtitle, memberRows) => {
+    // A-Z by name, with members that have no name at the end.
+    const rows = [...memberRows].sort((a, b) => {
+      const nameA = String(a.full_name || '').trim();
+      const nameB = String(b.full_name || '').trim();
+      if (!nameA !== !nameB) return nameA ? -1 : 1;
+      return nameA.localeCompare(nameB);
     });
-  }, [
-    members, categoryFilter, serviceFilter, rankFilter,
-    stateFilter, cityFilter, retirementFilter, ageRange, ageBounds.min, ageBounds.max,
-  ]);
+    setRawDataSearch('');
+    setRawDataView({ title, subtitle, rows });
+  };
 
-  // Pass 2: apply date range on top of already-filtered set — avoids rescanning all 15k on date change
-  const filteredMembers = useMemo(() => {
-    const fromBoundary = parseDateBoundary(registrationDateFrom, false);
-    const toBoundary = parseDateBoundary(registrationDateTo, true);
-    if (!fromBoundary && !toBoundary) return filteredMembersNoDateRange;
-
-    const excluded = [];
-    const result = filteredMembersNoDateRange.filter((member) => {
-      const registrationDate = member.__registrationDate || parseMemberDate(member.registration_date);
-      if (!registrationDate) {
-        excluded.push({ member_id: member.member_id, full_name: member.full_name, registration_date: member.registration_date, reason: 'missing/unparseable date' });
-        return false;
-      }
-      if (fromBoundary && registrationDate < fromBoundary) {
-        excluded.push({ member_id: member.member_id, full_name: member.full_name, registration_date: member.registration_date, reason: 'before From Date' });
-        return false;
-      }
-      if (toBoundary && registrationDate > toBoundary) {
-        excluded.push({ member_id: member.member_id, full_name: member.full_name, registration_date: member.registration_date, reason: 'after To Date' });
-        return false;
-      }
-      return true;
+  const openRawData = (title, subtitle, memberIds) => {
+    const rows = [];
+    memberIds.forEach((id) => {
+      if (!applicantMemberSet.has(id)) return;
+      const member = memberById.get(id);
+      if (member) rows.push(member);
     });
+    openRawDataRows(title, subtitle, rows);
+  };
 
-    if (excluded.length) {
-      console.warn(`[Dashboard] Date filter excluded ${excluded.length} member(s) — open this list to see why:`, excluded);
+  // Same rule (and same member set) as the Registered Today / Last 3 Months
+  // numbers in registrationAnalytics: dashboard filters except the date range.
+  const openRegisteredSince = (title, subtitle, boundary) => {
+    openRawDataRows(
+      title,
+      subtitle,
+      filteredMembersNoDateRange.filter((member) => {
+        const parsedDate = member.__registrationDate || parseMemberDate(member.registration_date);
+        return parsedDate && parsedDate >= boundary;
+      })
+    );
+  };
+
+  const openTotalMembers = () => openRawDataRows('Total Members', 'All members in the current view', filteredMembers);
+
+  const openRegisteredToday = () => {
+    const now = new Date();
+    openRegisteredSince(
+      'Registered Today',
+      'Members who registered today',
+      new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    );
+  };
+
+  const openLast3Months = () => {
+    const now = new Date();
+    const boundary = new Date(now.getFullYear(), now.getMonth() - 2, 1);
+    openRegisteredSince('Last 3 Months', `Members who registered since ${formatDateDDMMMYYYY(boundary)}`, boundary);
+  };
+
+  // Search inside the open raw-data view (all blocks share it). The haystack
+  // per row is built once per opened view, so typing only does substring checks.
+  const debouncedRawDataSearch = useDebouncedValue(rawDataSearch, 150);
+
+  const rawDataHaystacks = useMemo(() => {
+    if (!rawDataView) return [];
+    return rawDataView.rows.map((member) =>
+      [
+        member.full_name,
+        member.phone_number || member.phone,
+        member.email,
+        member.category,
+        member.service,
+        member.rank,
+        member.city,
+        member.state,
+        (requirementData.labelsByMember.get(member.id) || []).join(' '),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+    );
+  }, [rawDataView, requirementData]);
+
+  const searchedRawRows = useMemo(() => {
+    if (!rawDataView) return [];
+    const term = debouncedRawDataSearch.trim().toLowerCase();
+    if (!term) return rawDataView.rows;
+    const matches = [];
+    for (let i = 0; i < rawDataView.rows.length; i += 1) {
+      if (rawDataHaystacks[i].includes(term)) matches.push(rawDataView.rows[i]);
     }
-    return result;
-  }, [filteredMembersNoDateRange, registrationDateFrom, registrationDateTo]);
-
+    return matches;
+  }, [rawDataView, rawDataHaystacks, debouncedRawDataSearch]);
 
   // Analytics (unchanged logic) ────────────────────────────────────────────────
   const analytics = useMemo(() => {
@@ -239,8 +442,14 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     const rankCounts = {};
     const stateCounts = {};
     let expSum = 0;
+    let categoryTotal = 0;
+    let serviceTotal = 0;
+    let rankTotal = 0;
 
     for (const member of filteredMembers) {
+      if (member.category) categoryTotal += 1;
+      if (member.service) serviceTotal += 1;
+      if (member.rank) rankTotal += 1;
       const rawGender = member.gender?.trim()?.toLowerCase();
       if (rawGender === 'male' || rawGender === 'm') genderCounts.Male = (genderCounts.Male || 0) + 1;
       else if (rawGender === 'female' || rawGender === 'f') genderCounts.Female = (genderCounts.Female || 0) + 1;
@@ -262,9 +471,12 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     const avgExp = total > 0 ? (expSum / total).toFixed(1) + 'Y' : '0Y';
     return {
       total,
+      categoryTotal,
+      serviceTotal,
+      rankTotal,
       genderCounts,
       categoryCounts: sortCountsDesc(categoryCounts),
-      serviceCounts: sortCountsDesc(serviceCounts),
+      serviceCounts: sortCountsDesc(serviceCounts, 10),
       rankCounts: sortCountsDesc(rankCounts, 15),
       stateCounts: sortCountsDesc(stateCounts),
       avgExp,
@@ -274,10 +486,20 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
   // react-google-charts treats any new `data` array reference as new data and
   // does a full SVG re-render of the India map, so this needs to be memoized
   // rather than built inline in JSX on every render.
+  const stateRows = useMemo(() => (analytics ? Object.entries(analytics.stateCounts) : []), [analytics]);
+  const stateTotal = useMemo(() => stateRows.reduce((sum, [, count]) => sum + count, 0), [stateRows]);
+
   const geoChartData = useMemo(() => {
-    if (!analytics) return [['State', 'Members']];
-    return [['State', 'Members'], ...Object.entries(analytics.stateCounts)];
-  }, [analytics]);
+    if (!stateRows.length) return [['State', 'Members']];
+    return [
+      ['State', 'Members', { type: 'string', role: 'tooltip' }],
+      ...stateRows.map(([state, count]) => [
+        state,
+        count,
+        `${state}\n${count.toLocaleString()} members (${((count / stateTotal) * 100).toFixed(1)}%)`,
+      ]),
+    ];
+  }, [stateRows, stateTotal]);
 
   const registrationAnalytics = useMemo(() => {
     if (loading || !filteredMembersNoDateRange.length) return null;
@@ -314,19 +536,13 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
   const hasData = Boolean(analytics);
 
   const clearAllFilters = () => {
-    setCategoryFilter([]);
-    setServiceFilter([]);
-    setRankFilter([]);
-    setStateFilter([]);
-    setCityFilter([]);
-    setRetirementFilter('All');
-    setAgeRange([ageBounds.min, ageBounds.max]);
-    setRegistrationDateFrom('');
-    setRegistrationDateTo('');
+    clearFilters();
+    setTcsCoordinatorOnly(false);
+    setRequirementTypeFilter('All');
   };
 
   const createChartData = (counts, colors = [
-    '#1976d2', '#43a047', '#e53935', '#fb8c00', '#7e57c2',
+    '#c2d45e', '#43a047', '#e53935', '#fb8c00', '#7e57c2',
     '#00897b', '#0288d1', '#f4511e', '#3949ab', '#546e7a',
   ]) => ({
     labels: Object.keys(counts),
@@ -334,34 +550,58 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
       label: 'Members',
       data: Object.values(counts),
       backgroundColor: colors.slice(0, Object.keys(counts).length),
-      borderWidth: 1,
-      borderColor: '#333',
+      borderWidth: 2,
+      borderColor: '#fff',
       borderRadius: 4,
       maxBarThickness: 60,
     }],
   });
 
-  const genderChartData = useMemo(() => (analytics ? createChartData(analytics.genderCounts) : null), [analytics]);
-  const categoryChartData = useMemo(() => (analytics ? createChartData(analytics.categoryCounts) : null), [analytics]);
-  const serviceChartData = useMemo(() => (analytics ? createChartData(analytics.serviceCounts) : null), [analytics]);
-  const rankChartData = useMemo(() => (analytics ? createChartData(analytics.rankCounts) : null), [analytics]);
-  const registrationChartData = useMemo(
-    () =>
-      createChartData({
-        Today: registrationAnalytics?.registeredToday ?? 0,
-        'Last 7 Days': registrationAnalytics?.registeredWeek ?? 0,
-        'This Month': registrationAnalytics?.registeredMonth ?? 0,
-        'Last 3 Months': registrationAnalytics?.registered3Months ?? 0,
-      }),
-    [registrationAnalytics]
+  // Group By (toolbar) → one extra chart: members per group, with count and % of
+  // the members in view. Multi-value fields (Tags, Project) can place a member in
+  // several groups, so those shares can add up past 100%.
+  const groupByChart = useMemo(() => {
+    if (!groupBy || !filteredMembers.length) return null;
+    const counts = {};
+    for (const member of filteredMembers) {
+      for (const label of multiGroupLabels(member, groupBy, (m, k) => getGroupLabels(m, k, filterOptions.Experience))) {
+        counts[label] = (counts[label] || 0) + 1;
+      }
+    }
+    const entries = Object.entries(counts).sort(([, a], [, b]) => b - a);
+    const shown = Object.fromEntries(entries.slice(0, 20));
+    return {
+      title: groupByLabel(MEMBER_GROUP_BY_OPTIONS, groupBy),
+      data: createChartData(shown, SINGLE_BAR_COLORS.concat(SINGLE_BAR_COLORS)),
+      options: createDistributionBarOptions(filteredMembers.length),
+      rows: Math.min(entries.length, 20),
+      hidden: Math.max(0, entries.length - 20),
+    };
+  }, [groupBy, filteredMembers, filterOptions]);
+
+  useEffect(() => {
+    import('../components/FinanceAnalytics').catch(() => {});
+  }, []);
+
+  const viewToggle = (
+    <div className="dashboard-view-toggle" role="tablist" aria-label="Dashboard view">
+      {[
+        { key: 'members', label: 'Members' },
+        { key: 'finance', label: 'Finance' },
+      ].map((tab) => (
+        <button
+          key={tab.key}
+          type="button"
+          role="tab"
+          aria-selected={dashboardView === tab.key}
+          className={dashboardView === tab.key ? 'active' : ''}
+          onClick={() => setDashboardView(tab.key)}
+        >
+          {tab.label}
+        </button>
+      ))}
+    </div>
   );
-
-  const pieOptions = PIE_CHART_OPTIONS;
-  const barOptions = BAR_CHART_OPTIONS;
-
-  if (loading) {
-    return <SkeletonLoader rows={8} fullPage label="Loading Dashboard…" />;
-  }
 
   return (
     <>
@@ -372,6 +612,71 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
           padding: 20px;
           box-sizing: border-box;
         }
+
+        .dashboard-container.finance-mode {
+          padding: 0;
+        }
+
+        .dashboard-view-toggle {
+          display: inline-flex;
+          margin-bottom: 18px;
+          border: 1px solid #c2d45e;
+          border-radius: 8px;
+          overflow: hidden;
+          background: #fff;
+        }
+
+        .dashboard-view-toggle button {
+          padding: 9px 26px;
+          border: none;
+          background: #fff;
+          color: #5f6f14;
+          font-size: 14px;
+          font-weight: 700;
+          cursor: pointer;
+        }
+
+        .dashboard-view-toggle button + button {
+          border-left: 1px solid #c2d45e;
+        }
+
+        .dashboard-view-toggle button.active {
+          background: #c2d45e;
+          color: #243014;
+        }
+
+        /* Members view header matches the Finance view's flat band (.fin-header). */
+        .dashboard-container.members-mode { padding: 0 !important; background: #f5f7fa; }
+        .dash-header {
+          margin: 0;
+          background: #fff;
+          padding: 32px 32px 16px;
+        }
+        .dash-header .dash-controls-row { margin-bottom: 16px; }
+        .dash-body { padding: 24px 32px; }
+        @media (max-width: 767px) {
+          .dash-header { padding: 20px 16px 12px; }
+          .dash-body { padding: 16px; }
+        }
+        .dash-title-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .dash-title-actions .dashboard-view-toggle { margin-bottom: 0; }
+        .dash-title-actions .dashboard-view-toggle button { height: 32px; padding: 0 18px; font-size: 13px; }
+        .dash-title-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+        .dash-title { display: flex; align-items: baseline; gap: 12px; }
+        .dash-title h1 { margin: 0; font-size: 28px; font-weight: 600; color: #111827; letter-spacing: -0.01em; }
+        .dash-title span { font-size: 14px; color: #64748b; }
+        .dash-outline-btn { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 11px; background: #fff; border: 1px solid #dde1e7; border-radius: 6px; color: #334155; font-size: 13px; cursor: pointer; white-space: nowrap; }
+        .dash-controls-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .member-toolbar-group { border: 1px solid #dde1e7; border-left: none; border-radius: 6px; background: #fff; display: flex; align-items: stretch; margin-left: auto; }
+        .member-toolbar-group > div:first-child { gap: 0 !important; }
+        .member-toolbar-group button { border: none !important; border-left: 1px solid #dde1e7 !important; border-radius: 0 !important; height: 32px !important; }
+        .member-toolbar-group > div:first-child > div:first-child button { border-radius: 6px 0 0 6px !important; }
+        .member-toolbar-group > div:last-child button { border-radius: 0 6px 6px 0 !important; }
+        .member-date-range-wrapper { width: 100%; }
+        .member-date-range-input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; font-size: 12px; color: #111827; outline: none; font-family: inherit; }
+        .member-date-range-input:focus { border-color: #c2d45e; box-shadow: 0 0 0 3px rgba(194, 212, 94, 0.12); }
+        #member-date-range-portal { position: relative; z-index: 10200; }
+        .member-date-range-popper { z-index: 10200; }
 
         .top-header {
           margin-bottom: 22px;
@@ -449,8 +754,8 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
         }
 
         .filter-group select:focus {
-          border-color: #1976d2;
-          box-shadow: 0 0 0 3px rgba(25, 118, 210, 0.12);
+          border-color: #c2d45e;
+          box-shadow: 0 0 0 3px rgba(194, 212, 94, 0.12);
         }
 
         .filter-group select option {
@@ -482,8 +787,8 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
         .date-range-row input[type="date"]:focus,
         .date-range-row select:focus,
         .date-picker-input:focus {
-          border-color: #2563eb;
-          box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
+          border-color: #c2d45e;
+          box-shadow: 0 0 0 4px rgba(194, 212, 94, 0.12);
         }
 
         .date-picker-wrapper {
@@ -554,8 +859,8 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
         .clear-btn {
           min-height: 40px;
           padding: 0 18px;
-          background: #1976d2;
-          color: white;
+          background: #c2d45e;
+          color: #243014;
           border: none;
           border-radius: 8px;
           font-weight: 600;
@@ -567,7 +872,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
         }
 
         .clear-btn:hover {
-          background: #1565c0;
+          background: #aabd3f;
         }
 
         .stats-grid {
@@ -607,10 +912,267 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
           font-size: 1.4rem;
         }
 
-        .card-icon.blue { background: #1976d2; }
+        .card-icon.blue { background: #c2d45e; color: #243014; }
         .card-icon.red { background: #475569; }
         .card-icon.new { background: #43a047; }
         .card-icon.quarter { background: #fb8c00; }
+        .card-icon.applied { background: #00897b; }
+
+        .stat-card.clickable,
+        .requirement-block {
+          cursor: pointer;
+        }
+
+        .stat-card.clickable:focus-visible,
+        .requirement-block:focus-visible {
+          outline: 2px solid #c2d45e;
+          outline-offset: 2px;
+        }
+
+        .requirement-section {
+          background: #ffffff;
+          border-radius: 10px;
+          padding: 20px;
+          margin-bottom: 40px;
+          box-shadow: 0 1px 4px rgba(0,0,0,0.07), 0 4px 12px rgba(0,0,0,0.05);
+          border: 1px solid #f1f5f9;
+        }
+
+        .requirement-section-header {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          margin-bottom: 16px;
+        }
+
+        .requirement-section-header h3 {
+          margin: 0;
+          font-size: 1rem;
+          font-weight: 700;
+          color: #1a2332;
+        }
+
+        .requirement-type-filter {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+        }
+
+        .requirement-type-filter button {
+          padding: 7px 14px;
+          border-radius: 20px;
+          border: 1px solid #cbd5e1;
+          background: #fff;
+          color: #334155;
+          font-weight: 700;
+          font-size: 13px;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+
+        .requirement-type-filter button.active {
+          background: #c2d45e;
+          border-color: #c2d45e;
+          color: #243014;
+        }
+
+        .requirement-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+          gap: 14px;
+          max-height: 420px;
+          overflow-y: auto;
+          padding: 2px;
+        }
+
+        .requirement-block {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          padding: 14px;
+          border: 1px solid #e2e8f0;
+          border-radius: 10px;
+          background: #f8fafc;
+          transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s;
+        }
+
+        .requirement-block:hover {
+          transform: translateY(-2px);
+          border-color: #c2d45e;
+          box-shadow: 0 4px 12px rgba(194, 212, 94, 0.15);
+        }
+
+        .requirement-type {
+          align-self: flex-start;
+          padding: 2px 10px;
+          border-radius: 10px;
+          font-size: 11px;
+          font-weight: 700;
+          color: #243014;
+          background: #c2d45e;
+        }
+
+        .requirement-type.project { background: #43a047; }
+        .requirement-type.tcs { background: #fb8c00; }
+
+        .requirement-title {
+          font-weight: 700;
+          font-size: 14px;
+          color: #0f172a;
+          line-height: 1.3;
+          overflow: hidden;
+          display: -webkit-box;
+          -webkit-line-clamp: 2;
+          -webkit-box-orient: vertical;
+        }
+
+        .requirement-company {
+          font-size: 12.5px;
+          color: #64748b;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+
+        .requirement-count {
+          margin-top: 6px;
+          font-size: 1.5rem;
+          font-weight: 700;
+          color: #5f6f14;
+        }
+
+        .requirement-count span {
+          font-size: 0.8rem;
+          font-weight: 600;
+          color: #64748b;
+        }
+
+        .requirement-empty {
+          padding: 18px;
+          text-align: center;
+          color: #64748b;
+          font-size: 14px;
+        }
+
+        .raw-data-overlay {
+          position: fixed;
+          inset: 0;
+          background: rgba(15, 23, 42, 0.5);
+          z-index: 1000;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 24px;
+        }
+
+        .raw-data-modal {
+          background: #fff;
+          border-radius: 12px;
+          width: min(1100px, 100%);
+          max-height: 85vh;
+          display: flex;
+          flex-direction: column;
+          box-shadow: 0 20px 50px rgba(15, 23, 42, 0.3);
+        }
+
+        .raw-data-header {
+          display: flex;
+          align-items: flex-start;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 18px 22px;
+          border-bottom: 1px solid #e2e8f0;
+        }
+
+        .raw-data-header h2 {
+          margin: 0;
+          font-size: 1.2rem;
+          color: #0f172a;
+        }
+
+        .raw-data-header p {
+          margin: 4px 0 0;
+          font-size: 13px;
+          color: #64748b;
+        }
+
+        .raw-data-close {
+          border: none;
+          background: transparent;
+          font-size: 28px;
+          line-height: 1;
+          cursor: pointer;
+          color: #475569;
+        }
+
+        .raw-data-body {
+          overflow: auto;
+          padding: 0 6px 6px;
+        }
+
+        .raw-data-header-actions {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+        }
+
+        .raw-data-search {
+          width: 280px;
+          max-width: 40vw;
+          padding: 9px 14px;
+          border: 1px solid #cbd5e1;
+          border-radius: 20px;
+          font-size: 13px;
+          color: #0f172a;
+          outline: none;
+        }
+
+        .raw-data-search:focus {
+          border-color: #c2d45e;
+          box-shadow: 0 0 0 3px rgba(194, 212, 94, 0.15);
+        }
+
+        .raw-data-grid {
+          min-width: 1000px;
+        }
+
+        .raw-data-row {
+          display: grid;
+          grid-template-columns: 1.5fr 1.1fr 1.9fr 1fr 1fr 0.8fr 1fr 1.1fr 2.2fr;
+          align-items: center;
+          gap: 8px;
+          padding: 0 12px;
+          font-size: 13px;
+          color: #0f172a;
+          border-bottom: 1px solid #eef2f6;
+          box-sizing: border-box;
+        }
+
+        .raw-data-row > div {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+
+        .raw-data-row.raw-data-head {
+          height: 40px;
+          background: #f1f5f9;
+          font-weight: 700;
+          color: #334155;
+          position: sticky;
+          top: 0;
+          z-index: 1;
+        }
+
+        .raw-data-row.clickable {
+          cursor: pointer;
+        }
+
+        .raw-data-row.clickable:hover {
+          background: #f0f7ff;
+        }
 
         .card-label {
           font-size: 1rem;
@@ -626,9 +1188,25 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
 
         .charts-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
-          gap: 28px;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 24px;
+          align-items: stretch;
         }
+
+        .state-split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr); gap: 20px; align-items: start; }
+        .state-table-wrap { max-height: 480px; overflow-y: auto; border: 1px solid #e5eaf1; border-radius: 8px; }
+        .state-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        .state-table th { position: sticky; top: 0; z-index: 3; background: #c2d45e; color: #243014; text-align: left; font-weight: 600; padding: 9px 12px; }
+        .state-table th:nth-child(n+2), .state-table td.num { text-align: left; }
+        .state-table td { padding: 7px 12px; border-bottom: 1px solid #eef1f5; color: #334155; }
+        .state-table td.num { font-variant-numeric: tabular-nums; font-weight: 600; color: #0f172a; }
+        .state-table td.pct { position: relative; z-index: 0; min-width: 110px; }
+        .state-table .pct-bar { position: absolute; left: 12px; top: 50%; height: 16px; transform: translateY(-50%); background: #e6eeb0; border-radius: 3px; max-width: calc(100% - 24px); }
+        .state-table .pct-text { position: relative; display: block; text-align: left; font-variant-numeric: tabular-nums; }
+        .state-table tfoot td { position: sticky; bottom: 0; z-index: 3; background: #f1f5f9; font-weight: 700; border-top: 1px solid #cbd5e1; }
+        @media (max-width: 900px) { .state-split { grid-template-columns: 1fr; } }
+        .charts-grid > .chart-card { min-width: 0; display: flex; flex-direction: column; }
+        .charts-grid > .chart-card .chart-container { flex: 1 1 auto; }
 
         .chart-card {
           background: #ffffff;
@@ -645,7 +1223,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
           text-align: center;
           color: #1a2332;
           padding-bottom: 12px;
-          border-bottom: 2px solid #e3f2fd;
+          border-bottom: 2px solid #f1f6d6;
         }
 
         .chart-container {
@@ -703,7 +1281,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
         ──────────────────────────────────────────────── */
         @media (max-width: 1024px) {
           .charts-grid {
-            grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+            grid-template-columns: 1fr;
           }
 
           .filter-controls {
@@ -788,196 +1366,292 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
         }
 
         
+        /* Accent used by the shared controls (Filters, Group By, Favorites, sliders, loader) */
+        .dashboard-container {
+          --accent: #c2d45e;
+          --accent-hover: #aabd3f;
+          --accent-text: #5f6f14;
+          --on-accent: #243014;
+        }
+        /* ── Dashboard design: cards, KPI pills, bar lists ───────────────── */
+        .dashboard-container.members-mode { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; color: #212529; }
+        .dash-title { flex-wrap: wrap; align-items: center; gap: 14px; }
+        .dash-body { display: flex; flex-direction: column; gap: 16px; }
+        .bo-kpis { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .bo-kpi { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 12px 0 10px; border-radius: 14px; border: 1px solid #d5dde8; background: #eef2f7; color: #1f2d3d; font: inherit; font-size: 13px; font-weight: 500; white-space: nowrap; }
+        .bo-kpi::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+        .bo-kpi b { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+        .bo-kpi-success { border-color: #c6e5cf; background: #e6f4ea; color: #1e6b32; }
+        .bo-kpi-danger { border-color: #f5c9c9; background: #fdecec; color: #9b1c1c; }
+        .bo-kpi-info { border-color: #d9e49a; background: #f1f6d6; color: #4a5a12; }
+        .bo-kpi-warning { border-color: #f3dcae; background: #fdf3e1; color: #8a5300; }
+        button.bo-kpi { cursor: pointer; transition: box-shadow .15s; }
+        button.bo-kpi:hover { box-shadow: 0 1px 4px rgba(0,0,0,.14); }
+        .bo-card { background: #fff; border: 1px solid #e3e7ed; border-radius: 8px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+        .bo-card h2 { margin: 0; font-size: 15px; font-weight: 600; color: #1d2127; }
+        .bo-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+        .bo-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+        @media (max-width: 900px) { .bo-grid-2 { grid-template-columns: 1fr; } }
+        .bo-th { padding: 9px 10px; text-align: left; font-weight: 600; font-size: 13px; color: #243014; white-space: nowrap; background: #c2d45e; }
+        .bo-td { padding: 8px 10px; border-top: 1px solid #e9ecef; font-size: 13px; color: #3c4047; white-space: nowrap; vertical-align: middle; }
+        .bo-num { text-align: left; font-variant-numeric: tabular-nums; }
+        .bo-row:nth-child(odd) { background: #f7f8fb; }
+        .bo-trunc { display: block; max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
+        .bo-type { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 10px; font-size: 11px; font-weight: 700; }
+        .bo-t-job { background: #f1f6d6; color: #4a5a12; }
+        .bo-t-tcs { background: #fdf3e1; color: #8a5300; }
+        .bo-t-proj { background: #e6f4ea; color: #1e6b32; }
+        .bo-chip { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border: 1px solid #d0d5dd; background: #fff; border-radius: 13px; font: inherit; font-size: 12px; color: #3c4047; cursor: pointer; }
+        .bo-chip[aria-pressed="true"] { background: #c2d45e; border-color: #c2d45e; color: #243014; }
+        .bo-link { align-self: flex-start; padding: 0; border: 0; background: none; font: inherit; color: #5f6f14; font-size: 13px; cursor: pointer; }
+        .bo-link:hover { color: #4a5a12; text-decoration: underline; }
+        td.bo-num .bo-link { font-weight: 600; }
+        .bo-bars { display: flex; flex-direction: column; gap: 7px; margin: 0; padding: 0; list-style: none; }
+        .bo-bar { display: grid; grid-template-columns: 110px minmax(0, 1fr) 118px; align-items: center; gap: 10px; font-size: 13px; color: #3c4047; }
+        .bo-bar-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .bo-bar-track { height: 12px; position: relative; }
+        .bo-bar-fill { display: block; height: 12px; min-width: 2px; border-radius: 0 4px 4px 0; }
+        .bo-bar-val { text-align: right; font-variant-numeric: tabular-nums; color: #1d2127; font-weight: 600; white-space: nowrap; }
+        .bo-bar-val small { font-weight: 400; color: #64748b; margin-left: 2px; }
+        .bo-legend-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 13px; color: #3c4047; }
+        .bo-legend-row span { display: inline-flex; align-items: center; gap: 6px; }
+        .bo-legend-row i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+        .bo-legend-row b { color: #1d2127; }
+        .bo-legend-row small { color: #64748b; }
+        .bo-tog { display: inline-flex; align-items: center; height: 28px; padding: 0 14px; border: 1px solid #cfd4da; background: #fff; font: inherit; font-size: 14px; color: #3c4047; cursor: pointer; }
+        .bo-tog[aria-pressed="true"] { background: #c2d45e; border-color: #c2d45e; color: #243014; font-weight: 600; }
+        .bo-tog:first-child { border-radius: 4px 0 0 4px; }
+        .bo-tog:last-child { border-radius: 0 4px 4px 0; }
+        .bo-tog + .bo-tog { margin-left: -1px; }
+        /* remaining chart cards (Group By, states) follow the same card look */
+        .charts-grid { grid-template-columns: 1fr; gap: 16px; }
+        .chart-card { border: 1px solid #e3e7ed; border-radius: 8px; box-shadow: none; padding: 16px 18px; }
+        .chart-card h3 { margin: 0 0 12px; padding-bottom: 0; border-bottom: 0; text-align: left; font-size: 15px; font-weight: 600; color: #1d2127; }
       `}</style>
 
-      <div className="dashboard-container">
-        <header className="top-header">
-          <div className="top-header-inner">
-            <div className="filter-heading">
-              <h1 style={{ margin: 0, fontSize: "30px", color: "#0f172a", fontWeight: 800 }}>Filters</h1>
+      <div className={`dashboard-container ${dashboardView === 'finance' ? 'finance-mode' : 'members-mode'}`}>
+        {dashboardView === 'finance' && (
+          <Suspense fallback={<TableLoadingSpinner label="Loading finance…" />}>
+            <FinanceAnalytics memberRecords={members} onMemberClick={onMemberClick} viewToggle={viewToggle} />
+          </Suspense>
+        )}
+
+        {dashboardView === 'members' && (
+        <>
+        <header className="dash-header">
+          <div className="dash-title-row">
+            <div className="dash-title">
+              <h1>Dashboard</h1>
+              <div className="bo-kpis" role="group" aria-label="Key numbers">
+                <button type="button" className="bo-kpi" title="Show the raw data" onClick={openTotalMembers}>
+                  <b>{(analytics?.total ?? filteredMembers.length).toLocaleString()}</b>Members
+                </button>
+                <span className="bo-kpi bo-kpi-info" title="Average experience">
+                  <b>{analytics?.avgExp ?? '0Y'}</b>Avg exp.
+                </span>
+                <button type="button" className="bo-kpi bo-kpi-warning" title="Registered today" onClick={openRegisteredToday}>
+                  <b>{registrationAnalytics?.registeredToday ?? 0}</b>Today
+                </button>
+                <button type="button" className="bo-kpi bo-kpi-info" title="Registered in the last 3 months" onClick={openLast3Months}>
+                  <b>{registrationAnalytics?.registered3Months ?? 0}</b>3 months
+                </button>
+                <button
+                  type="button"
+                  className="bo-kpi bo-kpi-success"
+                  title="Members who applied to any job or project"
+                  onClick={() => openRawData('Applied Members', 'Members who applied to any job or project', appliedInViewIds)}
+                >
+                  <b>{appliedMemberCount.toLocaleString()}</b>Applied
+                </button>
+              </div>
             </div>
-            <button className="clear-btn" onClick={clearAllFilters}>
-              Clear All
-            </button>
+            <div className="dash-title-actions">
+              {viewToggle}
+              <button type="button" className="dash-outline-btn" onClick={clearAllFilters}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+                Reset Filters
+              </button>
+            </div>
           </div>
-          <div className="filter-controls">
-            <MultiSelectDropdown
-              className="filter-span-2"
-              label="Category"
-              options={filterOptions.categories}
-              selected={categoryFilter}
-              onChange={setCategoryFilter}
-            />
 
-            <MultiSelectDropdown
-              className="filter-span-2"
-              label="Service"
-              options={availableServices}
-              selected={serviceFilter}
-              onChange={setServiceFilter}
+          <div className="dash-controls-row">
+            <OdooSearchBar
+              variant="boxed"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Search name, mobile, email..."
+              chips={filterChips}
             />
-
-            <MultiSelectDropdown
-              className="filter-span-2"
-              label="Rank"
-              options={availableRanks}
-              selected={rankFilter}
-              onChange={setRankFilter}
-            />
-
-            <MultiSelectDropdown
-              className="filter-span-2"
-              label="State"
-              options={filterOptions.states}
-              selected={stateFilter}
-              onChange={setStateFilter}
-            />
-
-            <MultiSelectDropdown
-              className="filter-span-2"
-              label="City"
-              options={availableCities}
-              selected={cityFilter}
-              onChange={setCityFilter}
-            />
-
-            <div className="filter-group filter-span-2">
-              <label>Retirement Status</label>
-              <select value={retirementFilter} onChange={(e) => setRetirementFilter(e.target.value)}>
-                <option value="All">All</option>
-                <option value="Retired">Retired</option>
-                <option value="Not Retired">Not Retired</option>
-              </select>
+            <div className="member-toolbar-group">
+              <OdooViewToolbar
+                variant="boxed"
+                quickFilters={quickFilters}
+                advancedContent={advancedFiltersPanel}
+                groupByOptions={MEMBER_GROUP_BY_OPTIONS}
+                groupBy={groupBy}
+                onGroupByChange={setGroupBy}
+                showViewToggle={false}
+              />
+              <FavoritesMenu
+                favorites={favorites}
+                onApply={applyFavorite}
+                onDelete={deleteFavorite}
+                onSave={saveCurrentAsFavorite}
+              />
             </div>
-
-            <div className="date-range-group">
-              <div className="date-range-title">
-                <strong>Date Range</strong>
-              </div>
-              <div className="date-range-row">
-                <div className="filter-group">
-                  <label>From Date</label>
-                  <DatePicker
-                    selected={toDatePickerValue(registrationDateFrom)}
-                    onChange={(date) => setRegistrationDateFrom(toDateInputValue(date))}
-                    dateFormat="dd MMM yyyy"
-                    placeholderText="Select date"
-                    className="date-picker-input"
-                    wrapperClassName="date-picker-wrapper"
-                    calendarClassName="date-picker-calendar"
-                    showPopperArrow={false}
-                  />
-                </div>
-
-                <div className="filter-group">
-                  <label>To Date</label>
-                  <DatePicker
-                    selected={toDatePickerValue(registrationDateTo)}
-                    onChange={(date) => setRegistrationDateTo(toDateInputValue(date))}
-                    dateFormat="dd MMM yyyy"
-                    placeholderText="Select date"
-                    className="date-picker-input"
-                    wrapperClassName="date-picker-wrapper"
-                    calendarClassName="date-picker-calendar"
-                    showPopperArrow={false}
-                  />
-                </div>
-              </div>
-              <div className="date-range-note">
-              </div>
-            </div>
-
-            <DualRangeSlider
-              className="range-filter-card"
-              label="Age Range"
-              helperText="Drag both handles to narrow the visible age range."
-              min={ageBounds.min}
-              max={ageBounds.max}
-              value={ageRange}
-              onChange={setAgeRange}
-              suffix=" yrs"
-            />
           </div>
         </header>
 
-        {hasData ? (
+        <div className="dash-body">
+        {loading ? (
+          <div style={{ height: "220px", display: "flex" }}>
+            <TableLoadingSpinner label="Loading dashboard…" />
+          </div>
+        ) : hasData ? (
           <>
-            <div className="stats-grid">
-              <div className="stat-card">
-                <div className="card-icon blue">
-                  <FaUsers size={28} />
+            <section className="bo-card" aria-labelledby="h-req">
+              <div className="bo-card-head">
+                <h2 id="h-req">Requirement-wise applicants</h2>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} role="group" aria-label="Requirement type">
+                  {REQUIREMENT_TYPE_FILTERS.map((option) => (
+                    <button
+                      key={option.key}
+                      type="button"
+                      className="bo-chip"
+                      aria-pressed={requirementTypeFilter === option.key}
+                      onClick={() => setRequirementTypeFilter(option.key)}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
                 </div>
-                <div className="card-label">Total Members</div>
-                <div className="card-value">{analytics.total.toLocaleString()}</div>
               </div>
+              {visibleRequirementBlocks.length === 0 ? (
+                <div className="requirement-empty">No applicants for the current filters.</div>
+              ) : (
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                    <thead>
+                      <tr>
+                        <th className="bo-th">Type</th>
+                        <th className="bo-th">Requirement</th>
+                        <th className="bo-th">Company</th>
+                        <th className="bo-th bo-num">Applicants</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(showAllRequirements ? visibleRequirementBlocks : visibleRequirementBlocks.slice(0, 8)).map((block) => {
+                        const subtitle = `${REQUIREMENT_TYPE_LABELS[block.type]}${block.company ? ` • ${block.company}` : ''}`;
+                        return (
+                          <tr key={block.id} className="bo-row">
+                            <td className="bo-td">
+                              <span className={`bo-type ${TYPE_PILL_CLASS[block.type.toLowerCase()] || ''}`}>
+                                {REQUIREMENT_TYPE_LABELS[block.type]}
+                              </span>
+                            </td>
+                            <td className="bo-td"><span className="bo-trunc" style={{ maxWidth: 420 }} title={block.title}>{block.title}</span></td>
+                            <td className="bo-td"><span className="bo-trunc" title={block.company}>{block.company || '—'}</span></td>
+                            <td className="bo-td bo-num">
+                              <button
+                                type="button"
+                                className="bo-link"
+                                title="Show the raw data"
+                                onClick={() => openRawData(block.title, subtitle, block.activeMemberIds)}
+                              >
+                                {block.count.toLocaleString()}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {visibleRequirementBlocks.length > 8 && (
+                <button type="button" className="bo-link" onClick={() => setShowAllRequirements((value) => !value)}>
+                  {showAllRequirements ? 'Show fewer' : `View all ${visibleRequirementBlocks.length} requirements →`}
+                </button>
+              )}
+            </section>
 
-              <div className="stat-card">
-                <div className="card-icon red">
-                  <FaClock size={28} />
-                </div>
-                <div className="card-label">Avg Experience</div>
-                <div className="card-value">{analytics.avgExp}</div>
-              </div>
+            <div className="bo-grid-2">
+              <section className="bo-card" aria-labelledby="h-gender">
+                <h2 id="h-gender">Gender</h2>
+                {(() => {
+                  const male = analytics.genderCounts.Male || 0;
+                  const female = analytics.genderCounts.Female || 0;
+                  const total = male + female;
+                  return (
+                    <>
+                      <div
+                        role="img"
+                        aria-label={`Male ${pctText(male, total)}, Female ${pctText(female, total)}`}
+                        style={{ display: 'flex', gap: 2, height: 16 }}
+                      >
+                        <span style={{ width: `${total ? (male / total) * 100 : 0}%`, background: BO_PRIMARY, borderRadius: '4px 0 0 4px' }} />
+                        <span style={{ width: `${total ? (female / total) * 100 : 0}%`, background: BO_ACCENT, borderRadius: '0 4px 4px 0' }} />
+                      </div>
+                      <div className="bo-legend-row">
+                        <span><i style={{ background: BO_PRIMARY }} />Male <b>{male.toLocaleString()}</b> <small>{pctText(male, total)}</small></span>
+                        <span><i style={{ background: BO_ACCENT }} />Female <b>{female.toLocaleString()}</b> <small>{pctText(female, total)}</small></span>
+                      </div>
+                    </>
+                  );
+                })()}
+              </section>
 
-              <div className="stat-card">
-                <div className="card-icon new">
-                  <FaUserPlus size={28} />
-                </div>
-                <div className="card-label">Registered Today</div>
-                <div className="card-value">{registrationAnalytics?.registeredToday ?? 0}</div>
-              </div>
+              <section className="bo-card" aria-labelledby="h-cat">
+                <h2 id="h-cat">By category</h2>
+                <BarList entries={Object.entries(analytics.categoryCounts)} total={analytics.categoryTotal} color={BO_PRIMARY} />
+              </section>
 
-              <div className="stat-card">
-                <div className="card-icon quarter">
-                  <FaCalendarAlt size={28} />
-                </div>
-                <div className="card-label">Last 3 Months</div>
-                <div className="card-value">{registrationAnalytics?.registered3Months ?? 0}</div>
-              </div>
+              <section className="bo-card" aria-labelledby="h-svc">
+                <h2 id="h-svc">By service</h2>
+                {(() => {
+                  const all = Object.entries(analytics.serviceCounts);
+                  const top = all.slice(0, 7);
+                  const others = analytics.serviceTotal - top.reduce((sum, [, n]) => sum + n, 0);
+                  return (
+                    <>
+                      <BarList entries={top} total={analytics.serviceTotal} color={BO_PRIMARY} />
+                      {others > 0 && <BarList entries={[['Others', others]]} total={analytics.serviceTotal} color={BO_MUTED} />}
+                    </>
+                  );
+                })()}
+              </section>
+
+              <section className="bo-card" aria-labelledby="h-rank">
+                <h2 id="h-rank">{showAllRanks ? 'By rank (top 15)' : 'By rank (top 5)'}</h2>
+                <BarList
+                  entries={Object.entries(analytics.rankCounts).slice(0, showAllRanks ? 15 : 5)}
+                  total={analytics.rankTotal}
+                  color={BO_PRIMARY}
+                />
+                <button type="button" className="bo-link" onClick={() => setShowAllRanks((value) => !value)}>
+                  {showAllRanks ? 'Show fewer' : 'View all ranks →'}
+                </button>
+              </section>
             </div>
 
             <div className="charts-grid">
-              <div className="chart-card">
-                <h3>Gender Wise Distribution</h3>
-                <div className="chart-container">
-                  <Pie data={genderChartData} options={pieOptions} plugins={CHART_DATALABELS_PLUGINS} />
+              {groupByChart && (
+                <div className="chart-card" style={{ gridColumn: '1 / -1' }}>
+                  <h3>
+                    Members by {groupByChart.title}
+                    {groupByChart.hidden > 0 ? ` (top 20, ${groupByChart.hidden} more not shown)` : ''}
+                  </h3>
+                  <div className="chart-container" style={{ height: Math.max(300, groupByChart.rows * 30 + 60) }}>
+                    <Bar data={groupByChart.data} options={groupByChart.options} plugins={CHART_DATALABELS_PLUGINS} />
+                  </div>
                 </div>
-              </div>
+              )}
 
-              <div className="chart-card">
-                <h3>Category Wise Distribution</h3>
-                <div className="chart-container">
-                  <Bar data={categoryChartData} options={barOptions} plugins={CHART_DATALABELS_PLUGINS} />
-                </div>
-              </div>
+              <RegistrationTrend members={filteredMembersNoDateRange} />
 
-              <div className="chart-card">
-                <h3>Service Wise Distribution</h3>
-                <div className="chart-container">
-                  <Bar data={serviceChartData} options={barOptions} plugins={CHART_DATALABELS_PLUGINS} />
-                </div>
-              </div>
-
-              <div className="chart-card">
-                <h3>Ranks Wise Distribution</h3>
-                <div className="chart-container">
-                  <Bar data={rankChartData} options={barOptions} plugins={CHART_DATALABELS_PLUGINS} />
-                </div>
-              </div>
-
-              <div className="chart-card">
-                <h3>Registration Trends</h3>
-                <div className="chart-container">
-                  <Bar
-                    data={registrationChartData}
-                    options={barOptions}
-                    plugins={CHART_DATALABELS_PLUGINS}
-                  />
-                </div>
-              </div>
-
-              <div className="chart-card">
+              <div className="chart-card" style={{ gridColumn: '1 / -1' }}>
                 <h3>State Wise Distribution (India)</h3>
+                <div className="state-split">
                 <div className="chart-container geo">
                   <Chart
                     chartType="GeoChart"
@@ -985,7 +1659,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
                     options={{
                       region: 'IN',
                       resolution: 'provinces',
-                      colorAxis: { colors: ['#e3f2fd', '#1976d2'] },
+                      colorAxis: { colors: ['#f1f6d6', '#9db235'] },
                       backgroundColor: 'transparent',
                       datalessRegionColor: '#f0f4f8',
                       keepAspectRatio: false,
@@ -993,6 +1667,29 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
                     width="100%"
                     height="100%"
                   />
+                </div>
+                <div className="state-table-wrap">
+                  <table className="state-table">
+                    <thead>
+                      <tr><th>State</th><th>Members</th><th>% of total</th></tr>
+                    </thead>
+                    <tbody>
+                      {stateRows.map(([state, count]) => (
+                        <tr key={state}>
+                          <td>{state}</td>
+                          <td className="num">{count.toLocaleString()}</td>
+                          <td className="pct">
+                            <span className="pct-bar" style={{ width: `${(count / stateRows[0][1]) * 100}%` }} />
+                            <span className="pct-text">{((count / stateTotal) * 100).toFixed(1)}%</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr><td>Total</td><td className="num">{stateTotal.toLocaleString()}</td><td className="pct"><span className="pct-text">100%</span></td></tr>
+                    </tfoot>
+                  </table>
+                </div>
                 </div>
               </div>
             </div>
@@ -1007,7 +1704,90 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
             </div>
           </div>
         )}
+        </div>
+        </>
+        )}
       </div>
+
+      {rawDataView && (
+        <div className="raw-data-overlay" onClick={() => setRawDataView(null)}>
+          <div
+            className="raw-data-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={rawDataView.title}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="raw-data-header">
+              <div>
+                <h2>{rawDataView.title}</h2>
+                <p>
+                  {rawDataView.subtitle} · {searchedRawRows.length.toLocaleString()}
+                  {searchedRawRows.length !== rawDataView.rows.length
+                    ? ` of ${rawDataView.rows.length.toLocaleString()}`
+                    : ''}{' '}
+                  member{rawDataView.rows.length === 1 ? '' : 's'}
+                </p>
+              </div>
+              <div className="raw-data-header-actions">
+                <input
+                  type="search"
+                  className="raw-data-search"
+                  placeholder="Search name, mobile, email, city..."
+                  aria-label="Search members"
+                  value={rawDataSearch}
+                  onChange={(event) => setRawDataSearch(event.target.value)}
+                  autoFocus
+                />
+                <button type="button" className="raw-data-close" aria-label="Close" onClick={() => setRawDataView(null)}>
+                  ×
+                </button>
+              </div>
+            </div>
+            <div className="raw-data-body">
+              <div className="raw-data-grid">
+                <div className="raw-data-row raw-data-head">
+                  <div>Name</div>
+                  <div>Mobile</div>
+                  <div>Email</div>
+                  <div>Category</div>
+                  <div>Service</div>
+                  <div>Rank</div>
+                  <div>City</div>
+                  <div>State</div>
+                  <div>Applied For</div>
+                </div>
+                {searchedRawRows.length === 0 ? (
+                  <div className="requirement-empty">No matching members.</div>
+                ) : (
+                  <RawDataList
+                    height={Math.min(
+                      searchedRawRows.length * RAW_DATA_ROW_HEIGHT,
+                      Math.max(240, Math.floor(window.innerHeight * 0.85) - 150)
+                    )}
+                    itemCount={searchedRawRows.length}
+                    itemSize={RAW_DATA_ROW_HEIGHT}
+                    width="100%"
+                    itemKey={(index, data) => data.rows[index].id}
+                    itemData={{
+                      rows: searchedRawRows,
+                      labelsByMember: requirementData.labelsByMember,
+                      onRowClick: onMemberClick
+                        ? (member) => {
+                            setRawDataView(null);
+                            onMemberClick(member, searchedRawRows);
+                          }
+                        : null,
+                    }}
+                  >
+                    {RawDataRow}
+                  </RawDataList>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

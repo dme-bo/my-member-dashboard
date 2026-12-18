@@ -1,31 +1,109 @@
 // src/pages/TempStaffPage.jsx
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, useCallback, Fragment } from "react";
 import {
   collection,
   db,
   query,
-  onSnapshot,
   addDoc,
   getDocs,
   orderBy,
   serverTimestamp,
   Timestamp,
 } from "../firestoreClient";
-import * as XLSX from "xlsx";
-import SkeletonLoader from "../components/SkeletonLoader";
+import TableLoadingSpinner from "../components/TableLoadingSpinner";
+import OdooSearchBar from "../components/OdooSearchBar";
+import OdooViewToolbar from "../components/OdooViewToolbar";
+import FilterAccordionList from "../components/FilterAccordionList";
+import FavoritesMenu from "../components/FavoritesMenu";
+import { loadProjectApplicationRows } from "../utils/applicationCache";
+import { formatDateDDMMMYYYY } from "../utils/dateFormat";
+import SelectionActionMenu from "../components/SelectionActionMenu";
+import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
+import SortArrow from "../components/SortArrow";
+import RecordPager from "../components/RecordPager";
+import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
+import useCollapsedGroups from '../hooks/useCollapsedGroups';
+
+// Default order (and the "third click" state): Full Name A→Z.
+const DEFAULT_SORT = { key: "full_name", dir: "asc" };
+
+const kanbanChipStyle = { padding: "2px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569", fontSize: "10.5px", fontWeight: 600 };
+
+function TempStaffCard({ item, viewMode, onClick }) {
+  return (
+    <div
+      onClick={onClick}
+      style={{
+        background: "#fff",
+        border: "1px solid #e2e8f0",
+        borderRadius: "10px",
+        padding: "12px 14px",
+        cursor: "pointer",
+        display: "flex",
+        flexDirection: "column",
+        gap: "6px",
+        boxShadow: "0 1px 2px rgba(0,0,0,0.04)",
+        overflow: "hidden",
+      }}
+    >
+      <div style={{ fontWeight: 700, fontSize: "14px", color: "#0f172a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {item.full_name || "-"}
+      </div>
+      <div style={{ fontSize: "12px", color: "#64748b" }}>{item.contact_number || "-"}</div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+        {viewMode === "applications" ? (
+          <>
+            {item.city && <span style={kanbanChipStyle}>{item.city}</span>}
+            {item.role && <span style={kanbanChipStyle}>{item.role}</span>}
+            {item.coordinator_name && <span style={kanbanChipStyle}>{item.coordinator_name}</span>}
+          </>
+        ) : (
+          <>
+            {item.coordinator_type && <span style={kanbanChipStyle}>{item.coordinator_type}</span>}
+            {Array.isArray(item.locations) && item.locations.slice(0, 2).map((l, i) => l.city && <span key={i} style={kanbanChipStyle}>{l.city}</span>)}
+          </>
+        )}
+      </div>
+      {viewMode === "applications" && item.status && (
+        <span
+          style={{
+            alignSelf: "flex-start",
+            padding: "2px 8px",
+            borderRadius: "999px",
+            fontSize: "10.5px",
+            fontWeight: 700,
+            background: item.status === "Active" ? "#d4edda" : item.status === "Inactive" ? "#f8d7da" : "#fff3cd",
+            color: item.status === "Active" ? "#155724" : item.status === "Inactive" ? "#721c24" : "#856404",
+          }}
+        >
+          {item.status}
+        </span>
+      )}
+    </div>
+  );
+}
 
 export default function TempStaffPage() {
   const [selectedMember, setSelectedMember] = useState(null);
   const [searchTerm, setSearchTerm] = useState("");
-  const [filters, setFilters] = useState({});
-  const [membersData, setMembersData] = useState([]); // TCS Applications
+  const [filters, setFilters] = useState({ city: [], coordinator_type: [], status: [], role: [], coordinator_name: [] });
+  const [membersData, setMembersData] = useState([]); // TCS Applications (legacy tcsusersmaster)
+  const [newFlowTcsApplications, setNewFlowTcsApplications] = useState([]); // TCS-run projects from projectsmaster
   const [coordinatorsData, setCoordinatorsData] = useState([]); // Coordinators
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState("applications"); // "applications" or "coordinators"
-  const [isFiltersOpen, setIsFiltersOpen] = useState(false);
-  const [openDropdown, setOpenDropdown] = useState(null);
-  const [filterSearchTerms, setFilterSearchTerms] = useState({});
-  const filtersRef = useRef(null);
+  const [groupBy, setGroupBy] = useState(null);
+  const [kanbanView, setKanbanView] = useState("list");
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [favorites, setFavorites] = useState(() => {
+    try {
+      const raw = localStorage.getItem("tcsPageFavorites");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Modal states
   const [activeTab, setActiveTab] = useState("personal");
@@ -38,80 +116,112 @@ export default function TempStaffPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const [rowsPerPage, setRowsPerPage] = useState(100);
 
-  // Helper: Format Date
-  const formatDateDDMMMYYYY = (dateInput) => {
-    if (!dateInput) return "-";
-    let date;
-    if (typeof dateInput === "string" && dateInput.includes("-")) {
-      date = new Date(dateInput + "T00:00:00");
-    } else if (dateInput.toDate) {
-      date = dateInput.toDate();
-    } else if (dateInput instanceof Date) {
-      date = dateInput;
-    } else {
-      return "-";
-    }
-    if (isNaN(date.getTime())) return "-";
-    return date.toLocaleDateString("en-GB", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    });
+  // Column sorting. The 4th column's key differs per viewMode, so reset the
+  // sort to the default whenever viewMode changes.
+  const { sort, setSort, toggleSort } = useTableSort(DEFAULT_SORT);
+  const [sortViewMode, setSortViewMode] = useState(viewMode);
+  if (sortViewMode !== viewMode) {
+    setSortViewMode(viewMode);
+    setSort(DEFAULT_SORT);
+  }
+  const handleSort = (key) => {
+    toggleSort(key);
+    setCurrentPage(1);
   };
+  const sortTh = (key, label, className = "tcs-th") => (
+    <th className={className} {...sortHeaderProps(key, sort, handleSort)}>
+      {label}
+      <SortArrow active={sort.key === key} dir={sort.dir} />
+    </th>
+  );
+
 
   const showToast = (message, type = "success") => {
     setToast({ show: true, message, type });
     setTimeout(() => setToast({ show: false, message: "", type: "success" }), 4000);
   };
 
-  // Both listeners below poll a full collection every 10s (see firestoreClient.js's
-  // onSnapshot). Their queries don't depend on viewMode, so a ref (rather than a
+  // Both collections below are read ONCE per visit (plus on Refresh). They used
+  // to be polled every 10s, which re-read the whole collection six times a
+  // minute while the page was open and was a large share of the daily Firestore
+  // read quota. Their queries don't depend on viewMode, so a ref (rather than a
   // [viewMode] dependency) lets the "which tab is loading" check stay current
-  // without tearing down and resubscribing (== an extra full refetch of both
-  // collections) on every tab toggle.
+  // without refetching both collections on every tab toggle.
   const viewModeRef = useRef(viewMode);
   useEffect(() => {
     viewModeRef.current = viewMode;
   }, [viewMode]);
 
+  // Bumped by the Refresh button to re-read both collections on demand.
+  const [reloadKey, setReloadKey] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+
   // Fetch TCS Applications
   useEffect(() => {
-    const q = query(collection(db, "tcsusersmaster"));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
+    let cancelled = false;
+    getDocs(query(collection(db, "tcsusersmaster")))
+      .then((snapshot) => {
+        if (cancelled) return;
         const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data(), type: "application" }));
         setMembersData(data);
         if (viewModeRef.current === "applications") setLoading(false);
-      },
-      (err) => {
+      })
+      .catch((err) => {
         console.error("Firestore Error (applications):", err);
-        setLoading(false);
-      }
-    );
-    return () => unsubscribe();
+        if (!cancelled) setLoading(false);
+      })
+      .finally(() => {
+        if (!cancelled) setRefreshing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
+
+  // Applicants who applied through the member app to a projectsmaster posting
+  // run by TCS — fetched once (not polled like the legacy collection above)
+  // and merged into the Applications view below.
+  useEffect(() => {
+    let cancelled = false;
+    loadProjectApplicationRows()
+      .then(({ tcsRows }) => {
+        if (!cancelled) setNewFlowTcsApplications(tcsRows);
+      })
+      .catch((error) => console.error("Error fetching TCS project applications:", error));
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Fetch Coordinators
   useEffect(() => {
-    const q = query(collection(db, "tcscoordinatorusersmaster"));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
+    let cancelled = false;
+    getDocs(query(collection(db, "tcscoordinatorusersmaster")))
+      .then((snapshot) => {
+        if (cancelled) return;
         const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data(), type: "coordinator" }));
         setCoordinatorsData(data);
         if (viewModeRef.current === "coordinators") setLoading(false);
-      },
-      (err) => {
+      })
+      .catch((err) => {
         console.error("Firestore Error (coordinators):", err);
-        setLoading(false);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
+
+  const handleRefresh = () => {
+    setRefreshing(true);
+    setReloadKey((key) => key + 1);
+  };
 
   // Current data
-  const currentData = viewMode === "applications" ? membersData : coordinatorsData;
+  const currentData = useMemo(
+    () => (viewMode === "applications" ? [...membersData, ...newFlowTcsApplications] : coordinatorsData),
+    [viewMode, membersData, newFlowTcsApplications, coordinatorsData]
+  );
 
   // Dynamic filter options
   const dynamicFilterOptions = useMemo(() => {
@@ -138,11 +248,11 @@ export default function TempStaffPage() {
     });
 
     return {
-      city: ["All", ...Array.from(uniqueCities).sort()],
-      coordinator_type: ["All", ...Array.from(uniqueCoordinatorTypes).sort()],
-      status: ["All", ...Array.from(uniqueStatuses).sort()],
-      role: ["All", ...Array.from(uniqueRoles).sort()],
-      coordinator_name: ["All", ...Array.from(uniqueCoordinatorNames).sort()],
+      city: Array.from(uniqueCities).sort(),
+      coordinator_type: Array.from(uniqueCoordinatorTypes).sort(),
+      status: Array.from(uniqueStatuses).sort(),
+      role: Array.from(uniqueRoles).sort(),
+      coordinator_name: Array.from(uniqueCoordinatorNames).sort(),
     };
   }, [currentData, viewMode]);
 
@@ -153,10 +263,17 @@ export default function TempStaffPage() {
     const fetchNotes = async () => {
       setNotesLoading(true);
       try {
-        const collectionName =
-          selectedMember.type === "coordinator" ? "tcscoordinatorusersmaster" : "tcsusersmaster";
-
-        const interactionsRef = collection(db, collectionName, selectedMember.id, "interactions");
+        // Applicants pulled in from a TCS-run projectsmaster posting are real
+        // members, so their notes live under users/{uid}/interactions — the
+        // same place MemberDetailModal reads/writes — instead of tcsusersmaster.
+        let interactionsRef;
+        if (selectedMember._newFlow) {
+          interactionsRef = collection(db, "users", selectedMember._uid, "interactions");
+        } else {
+          const collectionName =
+            selectedMember.type === "coordinator" ? "tcscoordinatorusersmaster" : "tcsusersmaster";
+          interactionsRef = collection(db, collectionName, selectedMember.id, "interactions");
+        }
         const q = query(interactionsRef, orderBy("createdAt", "desc"));
         const snapshot = await getDocs(q);
 
@@ -165,11 +282,7 @@ export default function TempStaffPage() {
           return {
             id: doc.id,
             date: data.createdAt
-              ? data.createdAt.toDate().toLocaleDateString("en-IN", {
-                  day: "2-digit",
-                  month: "short",
-                  year: "numeric",
-                })
+              ? formatDateDDMMMYYYY(data.createdAt)
               : "Unknown",
             contactPerson: data.contactPerson || selectedMember.full_name,
             notes: data.notes || "-",
@@ -212,48 +325,44 @@ export default function TempStaffPage() {
       );
     }
 
-    // Handle city filter (can be array or single value)
-    if (filters.city && filters.city !== "All") {
-      const cityValues = Array.isArray(filters.city) ? filters.city : [filters.city];
+    if (filters.city?.length) {
       if (viewMode === "applications") {
-        list = list.filter((m) => cityValues.includes(String(m.city || "").trim()));
+        list = list.filter((m) => filters.city.includes(String(m.city || "").trim()));
       } else {
         list = list.filter((m) =>
-          Array.isArray(m.locations) && m.locations.some((loc) => cityValues.includes(String(loc.city || "").trim()))
+          Array.isArray(m.locations) && m.locations.some((loc) => filters.city.includes(String(loc.city || "").trim()))
         );
       }
     }
-
-    // Handle coordinator_type filter (can be array or single value)
-    if (filters.coordinator_type && filters.coordinator_type !== "All") {
-      const values = Array.isArray(filters.coordinator_type) ? filters.coordinator_type : [filters.coordinator_type];
-      list = list.filter((m) => values.includes(String(m.coordinator_type || "").trim()));
+    if (filters.coordinator_type?.length) {
+      list = list.filter((m) => filters.coordinator_type.includes(String(m.coordinator_type || "").trim()));
+    }
+    if (filters.status?.length) {
+      list = list.filter((m) => filters.status.includes(String(m.status || "").trim()));
+    }
+    if (filters.role?.length) {
+      list = list.filter((m) => filters.role.includes(String(m.role || "").trim()));
+    }
+    if (filters.coordinator_name?.length) {
+      list = list.filter((m) => filters.coordinator_name.includes(String(m.coordinator_name || "").trim()));
     }
 
-    // Handle status filter (can be array or single value)
-    if (filters.status && filters.status !== "All") {
-      const values = Array.isArray(filters.status) ? filters.status : [filters.status];
-      list = list.filter((m) => values.includes(String(m.status || "").trim()));
-    }
+    // Accessors mirror what each cell displays.
+    const accessors = {
+      full_name: (m) => String(m.full_name || "").trim(),
+      contact_number: (m) => String(m.contact_number || "").trim(),
+      city: (m) =>
+        viewMode === "applications"
+          ? String(m.city || "").trim()
+          : Array.isArray(m.locations)
+          ? m.locations.map((l) => l.city).join(", ").trim()
+          : "",
+      coordinator_name: (m) => String(m.coordinator_name || "").trim(),
+      coordinator_type: (m) => String(m.coordinator_type || "").trim(),
+    };
 
-    // Handle role filter (can be array or single value)
-    if (filters.role && filters.role !== "All") {
-      const values = Array.isArray(filters.role) ? filters.role : [filters.role];
-      list = list.filter((m) => values.includes(String(m.role || "").trim()));
-    }
-
-    // Handle coordinator_name filter (can be array or single value)
-    if (filters.coordinator_name && filters.coordinator_name !== "All") {
-      const values = Array.isArray(filters.coordinator_name) ? filters.coordinator_name : [filters.coordinator_name];
-      list = list.filter((m) => values.includes(String(m.coordinator_name || "").trim()));
-    }
-
-    list.sort((a, b) =>
-      (a.full_name || "").trim().toLowerCase().localeCompare((b.full_name || "").trim().toLowerCase())
-    );
-
-    return list;
-  }, [searchTerm, filters, currentData, viewMode]);
+    return sortRows(list, sort, accessors);
+  }, [searchTerm, filters, currentData, viewMode, sort]);
 
   const totalPages = Math.ceil(filteredAndSortedMembers.length / (rowsPerPage === Infinity ? 1 : rowsPerPage));
   const currentRows = rowsPerPage === Infinity
@@ -263,25 +372,77 @@ export default function TempStaffPage() {
         currentPage * rowsPerPage
       );
 
-  const handleFilterChange = (key, value) => {
-    setFilters((prev) => ({ ...prev, [key]: value === "All" ? "" : value }));
-    setCurrentPage(1);
-  };
+  // Grouping is applied within the current page's rows (not virtualized).
+  const groupedRows = useMemo(() => {
+    if (!groupBy) return null;
+
+    const getGroupLabels = (item, key) => {
+      if (key === "city") {
+        if (viewMode === "applications") {
+          const v = item.city;
+          return [v && String(v).trim() ? String(v).trim() : "Unspecified"];
+        }
+        const cities = (Array.isArray(item.locations) ? item.locations : []).map((l) => String(l.city || "").trim()).filter(Boolean);
+        return cities.length ? cities : ["Unspecified"];
+      }
+      const raw = item[key];
+      return [raw && String(raw).trim() ? String(raw).trim() : "Unspecified"];
+    };
+
+    const groups = new Map();
+    for (const item of currentRows) {
+      for (const label of multiGroupLabels(item, groupBy, getGroupLabels)) {
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(item);
+      }
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [groupBy, currentRows, viewMode]);
+
+  const { collapsedGroups, toggleGroupCollapsed } = useCollapsedGroups(groupBy);
 
   const clearFilters = () => {
-    setFilters({});
+    setFilters({ city: [], coordinator_type: [], status: [], role: [], coordinator_name: [] });
     setSearchTerm("");
     setCurrentPage(1);
   };
 
-  const openModal = (member) => {
+  const openModal = useCallback((member) => {
     setSelectedMember(member);
     setActiveTab("personal");
     setNewNotesList([]);
     setSavedNotes([]);
-  };
+  }, []);
 
   const closeModal = () => setSelectedMember(null);
+
+  // "‹ 1 of N ›" in the detail popup steps through the records in the order shown
+  // on screen (current view: applications or coordinators): every filtered+sorted
+  // record across all pages, or — with Group By — the rows of this page's expanded
+  // groups, top to bottom (each record once).
+  const navList = useMemo(() => {
+    if (!groupedRows) return filteredAndSortedMembers;
+    const seen = new Set();
+    const list = [];
+    for (const { items } of nestGroups(groupedRows, collapsedGroups.has)) {
+      for (const item of items || []) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        list.push(item);
+      }
+    }
+    return list;
+  }, [groupedRows, collapsedGroups, filteredAndSortedMembers]);
+  const navIndex = useMemo(
+    () => (selectedMember ? navList.findIndex((item) => item.id === selectedMember.id) : -1),
+    [navList, selectedMember]
+  );
+  const showPrevMember = useCallback(() => {
+    if (navIndex > 0) openModal(navList[navIndex - 1]);
+  }, [navIndex, navList, openModal]);
+  const showNextMember = useCallback(() => {
+    if (navIndex >= 0 && navIndex < navList.length - 1) openModal(navList[navIndex + 1]);
+  }, [navIndex, navList, openModal]);
 
   const addNewNote = () => {
     setNewNotesList([
@@ -313,10 +474,14 @@ export default function TempStaffPage() {
 
     setNotesLoading(true);
     try {
-      const collectionName =
-        selectedMember.type === "coordinator" ? "tcscoordinatorusersmaster" : "tcsusersmaster";
-
-      const ref = collection(db, collectionName, selectedMember.id, "interactions");
+      let ref;
+      if (selectedMember._newFlow) {
+        ref = collection(db, "users", selectedMember._uid, "interactions");
+      } else {
+        const collectionName =
+          selectedMember.type === "coordinator" ? "tcscoordinatorusersmaster" : "tcsusersmaster";
+        ref = collection(db, collectionName, selectedMember.id, "interactions");
+      }
       await Promise.all(
         valid.map((note) =>
           addDoc(ref, {
@@ -341,7 +506,7 @@ export default function TempStaffPage() {
         return {
           id: doc.id,
           date: d.createdAt
-            ? d.createdAt.toDate().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+            ? formatDateDDMMMYYYY(d.createdAt)
             : "Unknown",
           contactPerson: d.contactPerson || selectedMember.full_name,
           notes: d.notes || "-",
@@ -358,21 +523,12 @@ export default function TempStaffPage() {
     }
   };
 
-  // Close dropdown on click-outside
-  useEffect(() => {
-    const handleClickOutside = (event) => {
-      if (filtersRef.current && !filtersRef.current.contains(event.target) && openDropdown) {
-        setOpenDropdown(null);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [openDropdown]);
-
   // Export function
-  const handleExportXLSX = () => {
+  // Action → Export: only the ticked rows.
+  const handleExportSelected = async () => {
     try {
-      const dataToExport = (viewMode === "applications" ? membersData : coordinatorsData).map((item) => {
+      const source = viewMode === "applications" ? membersData : coordinatorsData;
+      const dataToExport = source.filter((item) => selectedIds.has(item.id)).map((item) => {
         if (viewMode === "applications") {
           return {
             Name: item.name || "-",
@@ -394,6 +550,7 @@ export default function TempStaffPage() {
         }
       });
 
+      const XLSX = await import("xlsx");
       const ws = XLSX.utils.json_to_sheet(dataToExport);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "Data");
@@ -408,250 +565,368 @@ export default function TempStaffPage() {
   const filterKeys = viewMode === "applications"
     ? ["coordinator_name", "city", "status", "role"]
     : ["city", "coordinator_type"];
+  const filterLabels = { coordinator_name: "Coordinator", city: "City", status: "Status", role: "Role", coordinator_type: "Coordinator Type" };
+  const groupByOptions = filterKeys.map((key) => ({ key, label: filterLabels[key] }));
 
-  if (loading) {
-    return (
-      <SkeletonLoader
-        rows={8}
-        fullPage
-        label={`Loading ${viewMode === "applications" ? "TCS Applications" : "Coordinators"}…`}
-      />
-    );
+  const filterChips = [];
+  Object.entries(filters).forEach(([key, values]) => {
+    if (!filterKeys.includes(key)) return;
+    (values || []).forEach((v) => {
+      filterChips.push({
+        key: `${key}:${v}`,
+        label: v,
+        onRemove: () => setFilters((prev) => ({ ...prev, [key]: prev[key].filter((x) => x !== v) })),
+      });
+    });
+  });
+  if (groupBy) {
+    filterChips.push({ key: "groupby", label: `Group: ${groupByLabel(groupByOptions, groupBy)}`, onRemove: () => setGroupBy(null) });
   }
 
+  const advancedFiltersPanel = (
+    <>
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "10px" }}>
+        <button
+          onClick={clearFilters}
+          style={{ padding: "6px 14px", background: "#c2d45e", color: "#243014", border: "none", borderRadius: "8px", fontSize: "12px", cursor: "pointer", fontWeight: "700" }}
+        >
+          Clear All
+        </button>
+      </div>
+      <FilterAccordionList
+        sections={filterKeys.map((key) => ({
+          key,
+          label: filterLabels[key],
+          options: dynamicFilterOptions[key] || [],
+          selected: filters[key] || [],
+          onChange: (next) => {
+            setFilters((prev) => ({ ...prev, [key]: next }));
+            setCurrentPage(1);
+          },
+        }))}
+      />
+    </>
+  );
+
+  const persistFavorites = (next) => {
+    setFavorites(next);
+    try {
+      localStorage.setItem("tcsPageFavorites", JSON.stringify(next));
+    } catch {
+      /* ignore storage errors */
+    }
+  };
+  const saveCurrentAsFavorite = (name) => {
+    persistFavorites([...favorites, { id: String(Date.now()), name, searchTerm, filters, groupBy }]);
+  };
+  const applyFavorite = (fav) => {
+    setSearchTerm(fav.searchTerm || "");
+    setFilters({ city: [], coordinator_type: [], status: [], role: [], coordinator_name: [], ...(fav.filters || {}) });
+    setGroupBy(fav.groupBy || null);
+    setCurrentPage(1);
+  };
+  const deleteFavorite = (id) => persistFavorites(favorites.filter((f) => f.id !== id));
+
+  const allPageSelected = currentRows.length > 0 && currentRows.every((r) => selectedIds.has(r.id));
+  const toggleSelectAllOnPage = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (currentRows.every((r) => next.has(r.id))) currentRows.forEach((r) => next.delete(r.id));
+      else currentRows.forEach((r) => next.add(r.id));
+      return next;
+    });
+  };
+  const toggleSelected = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const rangeStart = rowsPerPage === Infinity ? 1 : (currentPage - 1) * rowsPerPage + 1;
+  const rangeEnd = rowsPerPage === Infinity
+    ? filteredAndSortedMembers.length
+    : Math.min(currentPage * rowsPerPage, filteredAndSortedMembers.length);
+
+  const renderRow = (item) => (
+    <tr key={item.id} className="tcs-row" onClick={() => openModal(item)}>
+      <td className="tcs-td" onClick={(e) => e.stopPropagation()}>
+        <input
+          className="tcs-cb"
+          type="checkbox"
+          aria-label={`Select ${item.full_name || "row"}`}
+          checked={selectedIds.has(item.id)}
+          onChange={() => toggleSelected(item.id)}
+        />
+      </td>
+      <td className="tcs-td">{item.full_name || "-"}</td>
+      <td className="tcs-td tcs-num">{item.contact_number || "-"}</td>
+      <td className="tcs-td">
+        {viewMode === "applications"
+          ? item.city || "-"
+          : Array.isArray(item.locations)
+          ? item.locations.map((l) => l.city).join(", ") || "-"
+          : "-"}
+      </td>
+      <td className="tcs-td">
+        {viewMode === "applications" ? item.coordinator_name || "-" : item.coordinator_type || "-"}
+      </td>
+    </tr>
+  );
+
+
   return (
-    <div className="member-list-page">
+    <div className="member-list-page tcs-page page-fill">
+      <style>{`
+        /* Header band + table mirror the Members Master List (MemberListPage). */
+        .tcs-page { padding: 0 !important; max-width: none; background: #fff; min-height: calc(100vh - 64px); width: 100%; box-sizing: border-box; }
+        .tcs-header { background: #fff; padding: 32px 32px 16px; display: flex; flex-direction: column; gap: 16px; box-sizing: border-box; }
+        .tcs-title-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+        .tcs-title { display: flex; align-items: baseline; gap: 12px; }
+        .tcs-title h1 { margin: 0; font-size: 28px; font-weight: 600; color: #111827; letter-spacing: -0.01em; }
+        .tcs-title span { font-size: 14px; color: #64748b; font-weight: 400; }
+        .tcs-outline-btn { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 11px; border: 1px solid #dde1e7; background: #fff; border-radius: 6px; font: inherit; font-size: 13px; font-weight: 400; color: #334155; cursor: pointer; white-space: nowrap; }
+        .tcs-primary-btn { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 11px; border: 1px solid #dde1e7; background: #fff; color: #334155; border-radius: 6px; font: inherit; font-size: 13px; font-weight: 400; cursor: pointer; white-space: nowrap; }
+        .tcs-controls-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .member-toolbar-group { border: 1px solid #dde1e7; border-left: none; border-radius: 6px; background: #fff; display: flex; align-items: stretch; margin-left: auto; }
+        .member-toolbar-group > div:first-child { gap: 0 !important; }
+        .member-toolbar-group button { border: none !important; border-left: 1px solid #dde1e7 !important; border-radius: 0 !important; height: 32px !important; }
+        .member-toolbar-group > div:first-child > div:first-child button { border-radius: 6px 0 0 6px !important; }
+        .member-toolbar-group > div:last-child button { border-radius: 0 6px 6px 0 !important; }
+        .tcs-meta-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; min-height: 34px; }
+        .tcs-meta-left { display: flex; align-items: center; gap: 16px; }
+        .tcs-meta-right { display: flex; align-items: center; gap: 6px; }
+        .tcs-select { height: 30px; padding: 0 6px; border: 1px solid #dde1e7; border-radius: 6px; font: inherit; font-size: 12px; background: #fff; color: #334155; cursor: pointer; }
+        .tcs-range { font-size: 13px; color: #111827; font-weight: 600; white-space: nowrap; margin: 0 2px; }
+        .tcs-joined { display: flex; gap: 6px; }
+        .tcs-icon-btn { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; border: 1px solid #dde1e7; border-radius: 6px; background: #fff; color: #475569; cursor: pointer; padding: 0; }
+        .tcs-icon-btn:disabled { background: #f8fafc; color: #cbd5e1; cursor: not-allowed; }
+        .tcs-joined.tcs-view-toggle { gap: 0; background: #dde1e7; border: 1px solid #dde1e7; border-radius: 6px; overflow: hidden; margin-left: 2px; }
+        .tcs-view-toggle .tcs-icon-btn { width: 36px; height: 34px; border: none; border-radius: 0; color: #64748b; }
+        .tcs-view-toggle .tcs-icon-btn[aria-pressed="true"] { background: #f1f6d6; color: #5f6f14; }
+        .tcs-table-wrap { background: #fff; border-top: 1px solid #dde1e7; overflow-x: auto; }
+        .tcs-table { width: 100%; min-width: 820px; border-collapse: collapse; }
+        .tcs-th { height: 45px; padding: 0 10px; text-align: left; font-weight: 600; font-size: 13px; color: #243014; white-space: nowrap; background: #c2d45e; position: sticky; top: 0; z-index: 2; }
+        .tcs-td { height: 49px; padding: 0 10px; border-bottom: 1px solid #dde1e7; font-size: 13px; color: #64748b; white-space: nowrap; vertical-align: middle; }
+        .tcs-td:nth-child(2) { font-weight: 500; color: #111827; }
+        .tcs-num { text-align: left; }
+        .tcs-row { cursor: pointer; background: #fff; }
+        .tcs-row:nth-child(odd) { background: #f8fafc; }
+        .tcs-cb { width: 13px; height: 13px; margin: 0; accent-color: #c2d45e; cursor: pointer; vertical-align: middle; }
+        .tcs-th .tcs-cb { width: 14px; height: 14px; accent-color: #ffffff; }
+        .tcs-pill { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #f1f6d6; color: #4a5a12; font-size: 12px; font-weight: 600; margin-left: 6px; }
+        .tcs-group-row td { height: 40px; padding: 0 12px; font-size: 13px; font-weight: 600; cursor: pointer; background: #f1f5f9; color: #334155; border-bottom: 1px solid #dde1e7; }
+        .tcs-page .content-with-sidebar { margin-top: 0; gap: 0; }
+        .tcs-page .table-container { border: none; border-radius: 0; box-shadow: none; }
+        .tcs-empty { padding: 48px 20px; text-align: center; color: #94a3b8; font-size: 14px; }
+        @media (max-width: 640px) { .tcs-header { padding: 20px 16px 12px; } }
+      `}</style>
 
-      {/* Header Card */}
-      <div style={{ backgroundColor: "#fff", borderRadius: "12px", padding: "20px", marginBottom: "20px", boxShadow: "0 4px 6px rgba(0,0,0,0.06)" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "16px", marginBottom: isFiltersOpen ? "16px" : "0" }}>
-          {/* Search Input */}
-          <div style={{ position: "relative", flex: 1, maxWidth: "350px" }}>
-            <svg style={{ position: "absolute", left: "12px", top: "50%", transform: "translateY(-50%)", color: "#9ca3af", width: "16px", height: "16px" }} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.35-4.35"></path></svg>
-            <input
-              type="text"
-              placeholder={`Search by Name, Mobile${viewMode === "applications" ? ", Aadhaar, PAN" : ", Email"}...`}
-              aria-label="Search by name or mobile number"
-              value={searchTerm}
-              onChange={(e) => {
-                setSearchTerm(e.target.value);
-                setCurrentPage(1);
-              }}
-              style={{
-                padding: "12px 14px 12px 40px",
-                width: "100%",
-                borderRadius: "8px",
-                border: "1px solid #d1d5db",
-                fontSize: "14px",
-                backgroundColor: "white",
-                color: "black",
-              }}
-              autoFocus
-            />
+      {/* Header block */}
+      <div className="tcs-header page-header-band">
+        <div className="tcs-title-row">
+          <div className="tcs-title">
+            <h1>{viewMode === "applications" ? "TCS Applications" : "TCS Coordinators"}</h1>
+            <span>{filteredAndSortedMembers.length.toLocaleString()} {viewMode === "applications" ? "Applications" : "Coordinators"}</span>
           </div>
-
-          {/* Total Badge */}
-          <span style={{ backgroundColor: "#dcfce7", color: "#166534", padding: "6px 14px", borderRadius: "20px", fontSize: "13px", fontWeight: "600", whiteSpace: "nowrap",marginLeft: "auto" }}>
-            Total Applications:- <strong>{filteredAndSortedMembers.length}</strong>
-          </span>
-
-          {/* Filters Button */}
-          <button
-            onClick={() => setIsFiltersOpen(!isFiltersOpen)}
-            style={{
-              padding: "10px 20px",
-              backgroundColor: "white",
-              border: "1px solid #1976d2",
-              color: "#1976d2",
-              borderRadius: "8px",
-              cursor: "pointer",
-              fontWeight: "600",
-              fontSize: "14px",
-            }}
-          >
-            🔽 Filters
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button type="button" className="tcs-outline-btn" onClick={clearFilters}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /></svg>
+            Reset Filters
           </button>
-
-          {/* Export Button */}
           <button
-            onClick={handleExportXLSX}
-            style={{
-              padding: "10px 20px",
-              backgroundColor: "white",
-              border: "1px solid #1f2937",
-              color: "#1f2937",
-              borderRadius: "8px",
-              cursor: "pointer",
-              fontWeight: "600",
-              fontSize: "14px",
-            }}
+            type="button"
+            className="tcs-outline-btn"
+            onClick={handleRefresh}
+            disabled={refreshing}
+            title="Load the latest TCS data (the page no longer re-reads it automatically)"
           >
-            ⬇️ Export
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7" /><path d="M21 4v5h-5" /></svg>
+            {refreshing ? "Refreshing…" : "Refresh"}
           </button>
+          </div>
         </div>
 
-        {/* Inline Filters */}
-        {isFiltersOpen && (
-          <div ref={filtersRef} style={{ borderTop: "1px solid #e5e7eb", paddingTop: "16px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-              <strong style={{ fontSize: "14px", color: "#1f2937" }}>Filters</strong>
-              <button onClick={() => { setFilters({}); setOpenDropdown(null); }} style={{ padding: "6px 12px", backgroundColor: "#ef4444", color: "white", border: "none", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>Clear All</button>
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "12px" }}>
-              {filterKeys.map(filterKey => {
-                const selectedValues = Array.isArray(filters[filterKey]) ? filters[filterKey] : (filters[filterKey] && filters[filterKey] !== "All" ? [filters[filterKey]] : []);
-                const filterOptions = dynamicFilterOptions[filterKey] || [];
-                const searchTerm = filterSearchTerms[filterKey] || "";
-                const filteredOptions = filterOptions.filter(opt => opt.toLowerCase().includes(searchTerm.toLowerCase()));
-                const isDropdownOpen = openDropdown === filterKey;
+        <div className="tcs-controls-row">
+          <OdooSearchBar
+            variant="boxed"
+            value={searchTerm}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setCurrentPage(1);
+            }}
+            placeholder={`Search by Name, Mobile${viewMode === "applications" ? ", Aadhaar, PAN" : ", Email"}...`}
+            chips={filterChips}
+          />
 
-                return (
-                  <div key={filterKey} style={{ marginBottom: "8px" }}>
-                    <label style={{ display: "block", marginBottom: "6px", fontWeight: "600", fontSize: "12px", textTransform: "capitalize", color: "#374151" }}>{filterKey.replace(/_/g, " ")}</label>
-                    <div style={{ position: "relative" }}>
-                      <div
-                        onClick={() => setOpenDropdown(k => (k === filterKey ? null : filterKey))}
-                        style={{
-                          padding: "10px 12px",
-                          border: "1px solid #d1d5db",
-                          borderRadius: "6px",
-                          background: "#fff",
-                          cursor: "pointer",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          fontSize: "13px",
-                        }}
-                      >
-                        <span>{selectedValues.length > 0 ? selectedValues.join(", ") : "All"}</span>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ transform: isDropdownOpen ? "rotate(180deg)" : "rotate(0)", transition: "transform 0.2s" }}><path d="M6 9l6 6 6-6" /></svg>
-                      </div>
-                      {isDropdownOpen && (
-                        <div style={{ position: "absolute", top: "100%", left: 0, right: 0, background: "#fff", border: "1px solid #d1d5db", borderRadius: "6px", marginTop: "4px", zIndex: 200, maxHeight: "240px", overflow: "hidden", display: "flex", flexDirection: "column", boxShadow: "0 4px 12px rgba(0,0,0,0.1)" }}>
-                          <input autoFocus type="text" value={searchTerm} onChange={(e) => setFilterSearchTerms({ ...filterSearchTerms, [filterKey]: e.target.value })} placeholder="Search..." style={{ padding: "8px 10px", borderBottom: "1px solid #eee", outline: "none", fontSize: "12px" }} />
-                          <div style={{ maxHeight: "180px", overflowY: "auto" }}>
-                            {filteredOptions.length === 0 ? <div style={{ padding: "8px 10px", color: "#9ca3af", fontSize: "12px" }}>No options</div> : filteredOptions.map(o => (
-                              <div key={o} onClick={() => { if (selectedValues.includes(o)) { setFilters(prev => ({ ...prev, [filterKey]: selectedValues.filter(v => v !== o).length === 0 ? undefined : selectedValues.filter(v => v !== o) })); } else { setFilters(prev => ({ ...prev, [filterKey]: [...selectedValues, o] })); } setCurrentPage(1); }} style={{ padding: "8px 10px", cursor: "pointer", background: selectedValues.includes(o) ? "#eff6ff" : "transparent", display: "flex", justifyContent: "space-between", fontSize: "12px" }}><span>{o}</span>{selectedValues.includes(o) && <span style={{ color: "#10b981", fontWeight: "700" }}>✓</span>}</div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+          <div className="member-toolbar-group">
+            <OdooViewToolbar
+              variant="boxed"
+              quickFilters={[]}
+              advancedContent={advancedFiltersPanel}
+              groupByOptions={groupByOptions}
+              groupBy={groupBy}
+              onGroupByChange={setGroupBy}
+              showViewToggle={false}
+            />
+            <FavoritesMenu
+              favorites={favorites}
+              onApply={applyFavorite}
+              onDelete={deleteFavorite}
+              onSave={saveCurrentAsFavorite}
+            />
+          </div>
+        </div>
+
+        <div className="tcs-meta-row">
+          <SelectionActionMenu count={selectedIds.size} onExport={handleExportSelected} onClear={() => setSelectedIds(new Set())} />
+          <div className="tcs-meta-left">
+          </div>
+          <div className="tcs-meta-right">
+            <select
+              className="tcs-select"
+              aria-label="Records per page"
+              value={rowsPerPage === Infinity ? "all" : rowsPerPage}
+              onChange={(e) => {
+                const value = e.target.value === "all" ? Infinity : Number(e.target.value);
+                setRowsPerPage(value);
+                setCurrentPage(1);
+              }}
+            >
+              <option value="all">All</option>
+              <option value={100}>100</option>
+              <option value={500}>500</option>
+              <option value={1000}>1000</option>
+              <option value={5000}>5000</option>
+            </select>
+            <span className="tcs-range">
+              {filteredAndSortedMembers.length === 0
+                ? "0 / 0"
+                : `${rangeStart.toLocaleString()}–${rangeEnd.toLocaleString()} / ${filteredAndSortedMembers.length.toLocaleString()}`}
+            </span>
+            <div className="tcs-joined">
+              <button
+                type="button"
+                className="tcs-icon-btn"
+                aria-label="Previous page"
+                disabled={currentPage === 1}
+                onClick={() => setCurrentPage((p) => p - 1)}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
+              </button>
+              <button
+                type="button"
+                className="tcs-icon-btn"
+                aria-label="Next page"
+                disabled={currentPage === totalPages || rowsPerPage === Infinity || totalPages === 0}
+                onClick={() => setCurrentPage((p) => p + 1)}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+              </button>
+            </div>
+            <div className="tcs-joined tcs-view-toggle">
+              <button type="button" className="tcs-icon-btn" aria-label="List view" aria-pressed={kanbanView === "list"} onClick={() => setKanbanView("list")}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+              </button>
+              <button type="button" className="tcs-icon-btn" aria-label="Kanban view" aria-pressed={kanbanView === "kanban"} onClick={() => setKanbanView("kanban")}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="4" width="4" height="16" /><rect x="10" y="4" width="4" height="10" /><rect x="16" y="4" width="4" height="13" /></svg>
+              </button>
             </div>
           </div>
-        )}
+        </div>
       </div>
 
-      <div className="content-with-sidebar">
-        <div className="table-container">
-          <div style={{ height: "70vh", minHeight: "400px", overflowY: "auto", border: "1px solid #eee", borderRadius: "8px", background: "#fff" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed" }}>
-              <colgroup>
-                <col style={{ width: "35%" }} />
-                <col style={{ width: "25%" }} />
-                <col style={{ width: "20%" }} />
-                <col style={{ width: "20%" }} />
-              </colgroup>
-              <thead style={{ position: "sticky", top: 0, background: "#f9f9f9", zIndex: 10 }}>
+      <div className="content-with-sidebar page-fill-mid">
+        <div className="table-container page-fill-mid" style={{ width: "100%" }}>
+          {loading ? (
+            <TableLoadingSpinner label={`Loading ${viewMode === "applications" ? "TCS Applications" : "Coordinators"}…`} />
+          ) : kanbanView === "kanban" ? (
+            <div className="page-fill-scroll" style={{ background: "#fff", padding: "16px 32px" }}>
+              {currentRows.length === 0 ? (
+                <div className="tcs-empty">
+                  {searchTerm || Object.values(filters).some((v) => v.length)
+                    ? "No records found matching your criteria"
+                    : `No ${viewMode === "applications" ? "applications" : "coordinators"} registered yet`}
+                </div>
+              ) : groupedRows ? (
+                nestGroups(groupedRows, collapsedGroups.has).map(({ key: label, label: groupTitle, level: groupLevel, count: groupCount, open: groupOpen, items: rows }) => (
+                  <div key={label} style={{ marginBottom: "12px" }}>
+                    <div
+                      onClick={() => toggleGroupCollapsed(label)}
+                      style={{ display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px", background: "#eef2e6", color: "#2f4a22", borderRadius: "8px", cursor: "pointer", fontWeight: 600 }}
+                    >
+                      {groupLevel > 0 && <span style={{ display: "inline-block", width: groupLevel * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", transform: !groupOpen ? "rotate(-90deg)" : "none" }}>▾</span>
+                      {groupTitle} <span className="tcs-pill">{groupCount}</span>
+                    </div>
+                    {!!rows && (
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px", marginTop: "10px" }}>
+                        {(rows || []).map((item) => (
+                          <TempStaffCard key={item.id} item={item} viewMode={viewMode} onClick={() => openModal(item)} />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))
+              ) : (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px" }}>
+                  {currentRows.map((item) => (
+                    <TempStaffCard key={item.id} item={item} viewMode={viewMode} onClick={() => openModal(item)} />
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+          <div className="tcs-table-wrap page-fill-scroll">
+            <table className="tcs-table">
+              <thead>
                 <tr>
-                  <th style={{ padding: "14px 12px", textAlign: "left" }}>Full Name</th>
-                  <th style={{ padding: "14px 12px", textAlign: "left" }}>Mobile</th>
-                  <th style={{ padding: "14px 12px", textAlign: "left" }}>City / Locations</th>
-                  <th style={{ padding: "14px 12px", textAlign: "left" }}>
-                    {viewMode === "applications" ? "Coordinator" : "Type"}
+                  <th className="tcs-th" style={{ width: "36px" }}>
+                    <input
+                      className="tcs-cb"
+                      type="checkbox"
+                      aria-label="Select all rows on this page"
+                      checked={allPageSelected}
+                      onChange={toggleSelectAllOnPage}
+                    />
                   </th>
+                  {sortTh("full_name", "Full Name")}
+                  {sortTh("contact_number", "Mobile", "tcs-th tcs-num")}
+                  {sortTh("city", "City / Locations")}
+                  {viewMode === "applications"
+                    ? sortTh("coordinator_name", "Coordinator")
+                    : sortTh("coordinator_type", "Type")}
                 </tr>
               </thead>
               <tbody>
                 {currentRows.length === 0 ? (
                   <tr>
-                    <td colSpan="4" style={{ textAlign: "center", padding: "80px", color: "#666", fontSize: "18px" }}>
-                      {searchTerm || Object.keys(filters).length > 0
+                    <td colSpan="5" className="tcs-empty">
+                      {searchTerm || Object.values(filters).some((v) => v.length)
                         ? "No records found matching your criteria"
                         : `No ${viewMode === "applications" ? "applications" : "coordinators"} registered yet`}
                     </td>
                   </tr>
-                ) : (
-                  currentRows.map((item) => (
-                    <tr
-                      key={item.id}
-                      onClick={() => openModal(item)}
-                      style={{ cursor: "pointer", borderBottom: "1px solid #eee" }}
-                    >
-                      <td style={{ padding: "12px" }}>{item.full_name || "-"}</td>
-                      <td style={{ padding: "12px" }}>{item.contact_number || "-"}</td>
-                      <td style={{ padding: "12px" }}>
-                        {viewMode === "applications"
-                          ? item.city || "-"
-                          : Array.isArray(item.locations)
-                          ? item.locations.map((l) => l.city).join(", ") || "-"
-                          : "-"}
-                      </td>
-                      <td style={{ padding: "12px" }}>
-                        {viewMode === "applications" ? item.coordinator_name || "-" : item.coordinator_type || "-"}
-                      </td>
-                    </tr>
+                ) : groupedRows ? (
+                  nestGroups(groupedRows, collapsedGroups.has).map(({ key: label, label: groupTitle, level: groupLevel, count: groupCount, open: groupOpen, items: rows }) => (
+                    <Fragment key={label}>
+                      <tr className="tcs-group-row">
+                        <td colSpan={5} onClick={() => toggleGroupCollapsed(label)}>
+                          {groupLevel > 0 && <span style={{ display: "inline-block", width: groupLevel * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", marginRight: "8px", transform: !groupOpen ? "rotate(-90deg)" : "none" }}>▾</span>
+                          {groupTitle} <span className="tcs-pill">{groupCount}</span>
+                        </td>
+                      </tr>
+                      {!!rows && (rows || []).map((item) => renderRow(item))}
+                    </Fragment>
                   ))
+                ) : (
+                  currentRows.map((item) => renderRow(item))
                 )}
               </tbody>
             </table>
           </div>
-
-          {/* Pagination */}
-          <div style={{ display: "flex", justifyContent: "space-between", padding: "20px 10px", flexWrap: "wrap", gap: "15px" }}>
-            <div style={{ display: "flex", alignItems: "center" }}>
-              <span style={{ marginRight: "10px" }}>Rows per page:</span>
-              <select
-                value={rowsPerPage === Infinity ? "all" : rowsPerPage}
-                onChange={(e) => {
-                  const value = e.target.value === "all" ? Infinity : Number(e.target.value);
-                  setRowsPerPage(value);
-                  setCurrentPage(1);
-                }}
-                style={{ padding: "6px 10px", borderRadius: "4px", border: "1px solid #ccc" }}
-              >
-                <option value="all">All</option>
-                <option value={100}>100</option>
-                <option value={500}>500</option>
-                <option value={1000}>1000</option>
-                <option value={5000}>5000</option>
-              </select>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: "15px" }}>
-              <button
-                disabled={currentPage === 1}
-                onClick={() => setCurrentPage((p) => p - 1)}
-                style={{
-                  padding: "8px 14px",
-                  background: "#1976d2",
-                  color: "#fff",
-                  border: "none",
-                  borderRadius: "4px",
-                  opacity: currentPage === 1 ? 0.5 : 1,
-                }}
-              >
-                Previous
-              </button>
-              <span>Page {currentPage} of {totalPages || 1}</span>
-              <button
-                disabled={currentPage === totalPages || rowsPerPage === Infinity}
-                onClick={() => setCurrentPage((p) => p + 1)}
-                style={{
-                  padding: "8px 14px",
-                  background: "#1976d2",
-                  color: "#fff",
-                  border: "none",
-                  borderRadius: "4px",
-                  opacity: (currentPage === totalPages || rowsPerPage === Infinity) ? 0.5 : 1,
-                }}
-              >
-                Next
-              </button>
-            </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -720,8 +995,8 @@ export default function TempStaffPage() {
                 style={{
                   padding: "24px",
                   borderBottom: "1px solid #eee",
-                  backgroundColor: "#1976d2",
-                  color: "#fff",
+                  backgroundColor: "#c2d45e",
+                  color: "#243014",
                   display: "flex",
                   alignItems: "center",
                   flexShrink: 0,
@@ -737,12 +1012,15 @@ export default function TempStaffPage() {
                       : `Type: ${selectedMember.coordinator_type || "-"}`}
                   </p>
                 </div>
-                <button
-                  onClick={closeModal}
-                  style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
-                >
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
+                  <RecordPager index={navIndex} total={navList.length} onPrev={showPrevMember} onNext={showNextMember} />
+                  <button
+                    onClick={closeModal}
+                    style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
 
               {/* Tabs */}
@@ -759,8 +1037,8 @@ export default function TempStaffPage() {
                       border: "none",
                       background: "none",
                       fontWeight: activeTab === tab ? "600" : "400",
-                      color: activeTab === tab ? "#1976d2" : "#666",
-                      borderBottom: activeTab === tab ? "3px solid #1976d2" : "none",
+                      color: activeTab === tab ? "#c2d45e" : "#666",
+                      borderBottom: activeTab === tab ? "3px solid #c2d45e" : "none",
                       cursor: "pointer",
                     }}
                   >
@@ -894,8 +1172,8 @@ export default function TempStaffPage() {
                           disabled={notesLoading}
                           style={{
                             padding: "10px 20px",
-                            backgroundColor: "#2563eb",
-                            color: "white",
+                            backgroundColor: "#c2d45e",
+                            color: "#243014",
                             border: "none",
                             borderRadius: "6px",
                             fontWeight: "500",
@@ -937,10 +1215,10 @@ export default function TempStaffPage() {
                                       width: "100%",
                                       padding: "10px",
                                       borderRadius: "6px",
-                                      border: "1px solid #3b82f6",
-                                      backgroundColor: "#eff6ff",
+                                      border: "1px solid #c2d45e",
+                                      backgroundColor: "#f1f6d6",
                                       fontWeight: "500",
-                                      color: "#1976d2",
+                                      color: "#5f6f14",
                                     }}
                                   />
                                 </div>
@@ -1045,7 +1323,7 @@ export default function TempStaffPage() {
                         <div style={{ overflowX: "auto", borderRadius: "8px", boxShadow: "0 4px 6px -1px rgba(0,0,0,0.1)" }}>
                           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "14px" }}>
                             <thead>
-                              <tr style={{ backgroundColor: "#2563eb", color: "white" }}>
+                              <tr style={{ backgroundColor: "#c2d45e", color: "#243014" }}>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Date</th>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Member Name</th>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Notes</th>
@@ -1093,8 +1371,8 @@ export default function TempStaffPage() {
                   onClick={closeModal}
                   style={{
                     padding: "10px 24px",
-                    background: "#1976d2",
-                    color: "#fff",
+                    background: "#c2d45e",
+                    color: "#243014",
                     border: "none",
                     borderRadius: "6px",
                     fontSize: "16px",

@@ -1,45 +1,66 @@
 // src/pages/TrainingPage.jsx
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, Fragment } from "react";
+import OdooSearchBar from "../components/OdooSearchBar";
+import OdooViewToolbar from "../components/OdooViewToolbar";
 import {
   FaPlus,
   FaTimes,
-  FaFilter,
-  FaTrashAlt,
   FaChalkboardTeacher,
-  FaCalendarCheck,
-  FaCheckCircle,
-  FaUsers,
   FaLink,
   FaUserFriends,
   FaFolderOpen,
   FaExternalLinkAlt,
   FaEnvelope,
-  FaHistory,
   FaSearch,
   FaWhatsapp,
 } from "react-icons/fa";
-import { collection, db, addDoc, deleteDoc, doc, getDocs, updateDoc, serverTimestamp } from "../firestoreClient";
+import { collection, db, addDoc, doc, getDocs, updateDoc, serverTimestamp } from "../firestoreClient";
 import { getMemberName, getMemberPhone, getMemberEmail } from "../utils/memberFields";
 import SkeletonLoader from "../components/SkeletonLoader";
+import TableLoadingSpinner from "../components/TableLoadingSpinner";
+import FavoritesMenu from "../components/FavoritesMenu";
+import SelectionActionMenu from "../components/SelectionActionMenu";
+import WorkshopDetailModal from "../components/WorkshopDetailModal";
+import { formatDateDDMMMYYYY, formatDateTimeDDMMMYYYY, formatDateText, toValidDate } from "../utils/dateFormat";
+import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
+import useCollapsedGroups from '../hooks/useCollapsedGroups';
 
 const COLLECTION_NAME = "trainingsessions";
 const WORKSHOP_COLLECTION_NAME = "workshopsmaster";
 const WORKSHOP_APPLICANTS_SUBCOLLECTION = "workshop_users_applied";
-const MATERIAL_TYPES = ["Feedback Form", "Members Training Update", "Training Video"];
+// workshopsmaster/{workshopId}/attendance/{userId}: a document per member marked present.
+const WORKSHOP_ATTENDANCE_SUBCOLLECTION = "attendance";
+const WORKSHOP_FAVORITES_KEY = "workshopsPageFavorites";
 
 const WORKSHOP_MONTHS = {
   Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06",
   Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12",
 };
 
-// Workshop dates look like "06-Aug-2025 09:30" -> { date: "2025-08-06", time: "09:30" }
+// Workshop dates usually look like "06-Aug-2025 09:30" -> { date: "2025-08-06", time: "09:30" }.
+// Other formats ("27 Nov 2026", "27/11/2026", "2026-11-27", "27-NOV-2026",
+// Firestore Timestamps...) are parsed too — an unparsed date would otherwise
+// leave the workshop with no date and wrongly show it as Completed.
+const toYMD = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
 const parseWorkshopDateTime = (value) => {
   if (!value) return { date: "", time: "" };
-  const [datePart, timePart = ""] = String(value).trim().split(" ");
-  const [day, monName, year] = datePart.split("-");
-  const month = WORKSHOP_MONTHS[monName];
-  if (!day || !month || !year) return { date: "", time: timePart };
-  return { date: `${year}-${month}-${day.padStart(2, "0")}`, time: timePart };
+  if (typeof value === "string") {
+    const text = value.trim();
+    const match = text.match(/^(\d{1,2})-([A-Za-z]{3})[A-Za-z]*-(\d{4})(?:\s+(.*))?$/);
+    if (match) {
+      const [, day, monName, year, timePart = ""] = match;
+      const month = WORKSHOP_MONTHS[monName.charAt(0).toUpperCase() + monName.slice(1, 3).toLowerCase()];
+      if (month) return { date: `${year}-${month}-${day.padStart(2, "0")}`, time: timePart.trim() };
+    }
+    const timeMatch = text.match(/\b(\d{1,2}:\d{2}(?:\s*[AaPp][Mm])?)\s*$/);
+    const datePart = timeMatch ? text.slice(0, timeMatch.index).trim().replace(/[,\sT]+$/, "") : text;
+    const parsed = toValidDate(datePart) || toValidDate(text);
+    return { date: parsed ? toYMD(parsed) : "", time: timeMatch ? timeMatch[1] : "" };
+  }
+  const parsed = toValidDate(value);
+  return { date: parsed ? toYMD(parsed) : "", time: "" };
 };
 
 const createEmptyForm = () => ({
@@ -52,7 +73,6 @@ const createEmptyForm = () => ({
   teamEmails: "",
 });
 
-const createEmptyMaterialForm = () => ({ type: MATERIAL_TYPES[0], link: "" });
 
 const todayStr = () => {
   const now = new Date();
@@ -64,9 +84,7 @@ const todayStr = () => {
 
 const formatDateDisplay = (dateStr) => {
   if (!dateStr) return "-";
-  const date = new Date(`${dateStr}T00:00:00`);
-  if (Number.isNaN(date.getTime())) return dateStr;
-  return date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  return formatDateDDMMMYYYY(dateStr, dateStr);
 };
 
 // Trainees are stored as {id, name, phone}; older sessions may still have plain name strings.
@@ -81,7 +99,6 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
   const [form, setForm] = useState(createEmptyForm());
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
-  const [deletingId, setDeletingId] = useState("");
   const [togglingId, setTogglingId] = useState("");
   const [reminderModal, setReminderModal] = useState(null); // { session, field }
   const [sendingTraineeKey, setSendingTraineeKey] = useState("");
@@ -89,6 +106,10 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
   const [messageDrafts, setMessageDrafts] = useState({ first: "", final: "" });
   const [savingMessage, setSavingMessage] = useState(""); // "first" | "final" | ""
   const [memberSearch, setMemberSearch] = useState("");
+  const [detailSessionId, setDetailSessionId] = useState(null); // workshop detail modal
+  const [detailTab, setDetailTab] = useState("overview"); // tab the detail modal opens on
+  const [detailApplicants, setDetailApplicants] = useState([]); // registered for the open workshop
+  const [detailPresentIds, setDetailPresentIds] = useState([]); // marked present in the attendance collection
   const [addTraineesModal, setAddTraineesModal] = useState(null); // { session, trainees }
   const [addTraineesSearch, setAddTraineesSearch] = useState("");
   const [savingTrainees, setSavingTrainees] = useState(false);
@@ -116,23 +137,35 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
   const [selectedWorkshop, setSelectedWorkshop] = useState(null);
   const [loadingApplicants, setLoadingApplicants] = useState(false);
 
-  const [showFilters, setShowFilters] = useState(false);
-  const [statusFilter, setStatusFilter] = useState("All");
+  // ?status=Upcoming (report link "Workshops (Active)") pre-selects that status.
+  const [statusFilters, setStatusFilters] = useState(() => {
+    const status = new URLSearchParams(window.location.search).get("status");
+    return status === "Upcoming" || status === "Completed" ? [status] : [];
+  });
   const [topicSearch, setTopicSearch] = useState("");
+  // Report deep link (Workshop Posted): ?postedFrom=YYYY-MM-DD&postedTo=YYYY-MM-DD shows
+  // only workshops whose workshop_postedon falls in that range.
+  const [postedRange, setPostedRange] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const from = params.get("postedFrom");
+    return from ? { from, to: params.get("postedTo") || from } : null;
+  });
+  const [sessionsGroupBy, setSessionsGroupBy] = useState(null);
+  const { collapsedGroups, toggleGroupCollapsed } = useCollapsedGroups(sessionsGroupBy);
+  const [viewMode, setViewMode] = useState("list");
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [rowsPerPage, setRowsPerPage] = useState(100);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [favorites, setFavorites] = useState(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(WORKSHOP_FAVORITES_KEY) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
 
-  const [activeView, setActiveView] = useState("sessions");
-  const [documentsSession, setdocumentsSession] = useState(null);
-  const [materialForm, setMaterialForm] = useState(createEmptyMaterialForm());
-  const [materialFormError, setMaterialFormError] = useState("");
-  const [savingMaterial, setSavingMaterial] = useState(false);
   const [sendingEmail, setSendingEmail] = useState(false);
-  const [showUploadPicker, setShowUploadPicker] = useState(false);
-  const [uploadPickerSearch, setUploadPickerSearch] = useState("");
-  const [libraryTypeFilter, setLibraryTypeFilter] = useState("All");
-  const [libraryTrainingFilter, setLibraryTrainingFilter] = useState("All");
-  const [librarySearch, setLibrarySearch] = useState("");
-
-  const [historySearch, setHistorySearch] = useState("");
 
   const [toast, setToast] = useState({ show: false, message: "", type: "success" });
 
@@ -181,8 +214,11 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
           const applicantsSnap = await getDocs(
             collection(db, WORKSHOP_COLLECTION_NAME, docSnap.id, WORKSHOP_APPLICANTS_SUBCOLLECTION)
           );
-          if (applicantsSnap.size === 0) return null;
-          return { id: docSnap.id, ...docSnap.data(), applicantCount: applicantsSnap.size };
+          const applicantIds = applicantsSnap.docs.map((applicantDoc) => {
+            const data = applicantDoc.data() || {};
+            return data.user_id || data.uid || data.userId || applicantDoc.id;
+          });
+          return { id: docSnap.id, ...docSnap.data(), applicantCount: applicantsSnap.size, applicantIds };
         })
       );
       setWorkshops(results.filter(Boolean));
@@ -220,40 +256,223 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
     [sessions]
   );
 
-  const getSessionStatus = (session) => (String(session.date || "") >= todayStr() ? "Upcoming" : "Completed");
+  // One list of workshops: every scheduled session, plus workshops with applicants
+  // that have not been scheduled yet (shown as a row with a Schedule button).
+  const entries = useMemo(() => {
+    const scheduledIds = new Set(sessions.map((session) => session.workshopId).filter(Boolean));
+    const pending = workshops
+      .filter((workshop) => !scheduledIds.has(workshop.id))
+      .map((workshop) => {
+        const { date, time } = parseWorkshopDateTime(workshop.workshop_start_date);
+        return {
+          id: `workshop-${workshop.id}`,
+          __workshop: workshop,
+          date,
+          time,
+          topic: workshop.workshop_title || '',
+          trainer: '',
+          workshopOrganizer: workshop.workshop_organizer || '',
+          workshopLocation: workshop.workshop_location || '',
+          workshopFee: workshop.workshop_fee,
+        };
+      });
+    return [...sortedSessions, ...pending].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+  }, [sessions, sortedSessions, workshops]);
+
+  // A workshop scheduled from now on is Completed only when someone marks it so (in
+  // its detail modal) — passing its date does not move it. Sessions saved before that
+  // existed have no `completed` field at all, so they follow their date until someone
+  // marks or reopens them. Applicant-only workshops (never scheduled) follow their date.
+  // A session's attendee list is a snapshot from when it was scheduled, so it
+  // misses people who registered afterwards. The exact count is everyone who has
+  // registered for the workshop plus anyone added manually.
+  const getTraineeCount = (session) => {
+    const ids = new Set(
+      (session.attendees || []).map((t) => (typeof t === "string" ? t : t?.id)).filter(Boolean)
+    );
+    const workshop = workshops.find((item) => item.id === session.workshopId);
+    const removed = new Set(session.removedTraineeIds || []);
+    (workshop?.applicantIds || []).forEach((id) => { if (!removed.has(id)) ids.add(id); });
+    return ids.size;
+  };
+
+  const getSessionStatus = (session) => {
+    if (typeof session.completed === "boolean") return session.completed ? "Completed" : "Upcoming";
+    // Only a workshop with a date today or later is Upcoming; no date (or a past
+    // date) means Completed.
+    return session.date && session.date >= todayStr() ? "Upcoming" : "Completed";
+  };
 
   const filteredSessions = useMemo(() => {
     const term = topicSearch.trim().toLowerCase();
-    return sortedSessions.filter((session) => {
-      if (statusFilter !== "All" && getSessionStatus(session) !== statusFilter) return false;
+    const postedStart = postedRange ? new Date(`${postedRange.from}T00:00:00`).getTime() : null;
+    const postedEnd = postedRange ? new Date(`${postedRange.to}T23:59:59.999`).getTime() : null;
+    const workshopById = new Map(workshops.map((workshop) => [workshop.id, workshop]));
+    return entries.filter((session) => {
+      if (postedRange) {
+        const workshop = session.__workshop || workshopById.get(session.workshopId);
+        const posted = toValidDate(workshop?.workshop_postedon)?.getTime();
+        if (!Number.isFinite(posted) || posted < postedStart || posted > postedEnd) return false;
+      }
+      if (statusFilters.length && !statusFilters.includes(getSessionStatus(session))) return false;
       if (term && !String(session.topic || "").toLowerCase().includes(term)) return false;
       return true;
     });
-  }, [sortedSessions, statusFilter, topicSearch]);
+  }, [entries, statusFilters, topicSearch, postedRange, workshops]);
 
-  const hasActiveFilters = statusFilter !== "All" || topicSearch.trim() !== "";
+  const hasActiveFilters = statusFilters.length > 0 || topicSearch.trim() !== "" || Boolean(postedRange);
   const clearFilters = () => {
-    setStatusFilter("All");
+    setStatusFilters([]);
+    setPostedRange(null);
     setTopicSearch("");
+    setSessionsGroupBy(null);
+    setCurrentPage(1);
+  };
+  const toggleStatusFilter = (value) => {
+    setStatusFilters((prev) => (prev.includes(value) ? prev.filter((v) => v !== value) : [...prev, value]));
   };
 
-  const uploadPickerSessions = useMemo(() => {
-    const term = uploadPickerSearch.trim().toLowerCase();
-    const desc = [...sortedSessions].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
-    if (!term) return desc;
-    return desc.filter((session) => String(session.topic || "").toLowerCase().includes(term));
-  }, [sortedSessions, uploadPickerSearch]);
+  const SESSIONS_GROUP_BY_OPTIONS = [
+    { key: "status", label: "Status" },
+    { key: "trainer", label: "Trainer" },
+    { key: "organizer", label: "Organizer" },
+  ];
+
+  const groupSessions = (list) => {
+    if (!sessionsGroupBy) return null;
+    const getLabel = (session, key) => {
+      if (key === "status") return getSessionStatus(session);
+      if (key === "trainer") return session.trainer && session.trainer.trim() ? session.trainer.trim() : "Unspecified";
+      if (key === "organizer") return session.workshopOrganizer && session.workshopOrganizer.trim() ? session.workshopOrganizer.trim() : "Unspecified";
+      return "Unspecified";
+    };
+    const groups = new Map();
+    for (const session of list) {
+      for (const label of multiGroupLabels(session, sessionsGroupBy, getLabel)) {
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(session);
+      }
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  };
+
+  // Upcoming first (soonest at the top), then completed (most recent at the top).
+  const upcomingSessions = useMemo(
+    () => filteredSessions.filter((session) => getSessionStatus(session) === "Upcoming"),
+    [filteredSessions]
+  );
+  const completedSessions = useMemo(
+    () => filteredSessions.filter((session) => getSessionStatus(session) === "Completed").reverse(),
+    [filteredSessions]
+  );
+
+  const orderedSessions = sessionsGroupBy
+    ? groupSessions(filteredSessions).flatMap(([, items]) => items)
+    : [...upcomingSessions, ...completedSessions];
+  const totalItems = orderedSessions.length;
+  const pageSize = rowsPerPage === Infinity ? Math.max(totalItems, 1) : rowsPerPage;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const activePage = Math.min(currentPage, totalPages);
+  const pageRows = orderedSessions.slice((activePage - 1) * pageSize, activePage * pageSize);
+  // Detail-popup pager: every scheduled session in on-screen order (across
+  // pages and groups). Unscheduled workshop rows (__workshop) open the
+  // schedule flow instead of the detail popup, so they are skipped.
+  const detailNavSessions = orderedSessions.filter((session) => !session.__workshop);
+  const detailNavIndex = detailSessionId ? detailNavSessions.findIndex((session) => session.id === detailSessionId) : -1;
+  const goToDetailSession = (nextIndex, tab) => {
+    const next = detailNavSessions[nextIndex];
+    if (!next) return;
+    setDetailTab(tab || "overview");
+    setDetailApplicants([]);
+    setDetailPresentIds([]);
+    setDetailSessionId(next.id);
+  };
+  const rangeStart = totalItems ? (activePage - 1) * pageSize + 1 : 0;
+  const rangeEnd = Math.min(activePage * pageSize, totalItems);
+
+  // Grouped: Odoo-style nested groups (items only under an open last-level
+  // heading). Not grouped: the Upcoming / Completed sections.
+  const sections = sessionsGroupBy
+    ? nestGroups(groupSessions(pageRows), collapsedGroups.has).map((group) => ({
+        key: group.key,
+        label: group.label,
+        level: group.level,
+        open: group.open,
+        items: group.items,
+        total: group.count,
+        empty: "",
+      }))
+    : [
+        { key: "Upcoming Workshops", label: "Upcoming Workshops", items: pageRows.filter((s) => getSessionStatus(s) === "Upcoming"), total: upcomingSessions.length, empty: "No upcoming workshops." },
+        { key: "Completed Workshops", label: "Completed Workshops", items: pageRows.filter((s) => getSessionStatus(s) === "Completed"), total: completedSessions.length, empty: "No completed workshops yet." },
+      ]
+        .filter((section) => !statusFilters.length || section.total > 0)
+        .map((section) => {
+          const open = !collapsedGroups.has(section.key);
+          return { ...section, level: 0, open, items: open ? section.items : null };
+        });
+
+  const allRowsSelected = pageRows.length > 0 && pageRows.every((s) => selectedIds.has(s.id));
+  const someRowsSelected = !allRowsSelected && pageRows.some((s) => selectedIds.has(s.id));
+  const toggleSelectAll = () =>
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      pageRows.forEach((s) => (allRowsSelected ? next.delete(s.id) : next.add(s.id)));
+      return next;
+    });
+  const toggleSelect = (id) =>
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const handleExportSelected = () => {
+    const quote = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+    const rows = orderedSessions
+      .filter((s) => selectedIds.has(s.id))
+      .map((s) => [
+        s.date || "", s.time || "", s.topic || "", s.workshopOrganizer || "", s.workshopLocation || "",
+        s.workshopFee ?? "", s.__workshop ? s.__workshop.applicantCount : getTraineeCount(s), s.meetingLink || "", getSessionStatus(s),
+      ]);
+    const header = ["Date", "Time", "Workshop", "Organizer", "Location", "Fee", "Trainees", "Meeting Link", "Status"];
+    const csv = [header, ...rows].map((row) => row.map(quote).join(",")).join("\n");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    link.download = "workshops.csv";
+    link.click();
+    URL.revokeObjectURL(link.href);
+  };
+
+  const persistFavorites = (next) => {
+    setFavorites(next);
+    try {
+      localStorage.setItem(WORKSHOP_FAVORITES_KEY, JSON.stringify(next));
+    } catch (error) {
+      console.error("Error saving favorites:", error);
+    }
+  };
+  const saveCurrentAsFavorite = (name) =>
+    persistFavorites([...favorites, { id: Date.now().toString(36), name, topicSearch, statusFilters, groupBy: sessionsGroupBy }]);
+  const applyFavorite = (fav) => {
+    setTopicSearch(fav.topicSearch || "");
+    setStatusFilters(fav.statusFilters || []);
+    setSessionsGroupBy(fav.groupBy || null);
+    setCurrentPage(1);
+  };
+  const deleteFavorite = (id) => persistFavorites(favorites.filter((f) => f.id !== id));
 
   const counts = useMemo(() => {
-    const upcoming = sessions.filter((session) => getSessionStatus(session) === "Upcoming").length;
+    const upcoming = entries.filter((session) => getSessionStatus(session) === "Upcoming").length;
     const totalAttendance = sessions.reduce((sum, session) => sum + (session.attendees?.length || 0), 0);
     return {
-      total: sessions.length,
+      total: entries.length,
       upcoming,
-      completed: sessions.length - upcoming,
+      completed: entries.length - upcoming,
       totalAttendance,
     };
-  }, [sessions]);
+  }, [sessions, entries]);
 
   const updateForm = (field, value) => setForm((prev) => ({ ...prev, [field]: value }));
 
@@ -276,6 +495,59 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
           workshop_status: session.workshopStatus,
         }
       : null;
+
+  // Saves fields on a session doc and mirrors them into local state.
+  const patchSession = async (sessionId, fields) => {
+    try {
+      await updateDoc(doc(db, COLLECTION_NAME, sessionId), fields);
+      setSessions((prev) => prev.map((item) => (item.id === sessionId ? { ...item, ...fields } : item)));
+      return true;
+    } catch (error) {
+      console.error("Error saving workshop changes:", error);
+      showToast("Failed to save. Please try again.", "error");
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    const session = sessions.find((item) => item.id === detailSessionId);
+    if (!session?.workshopId) {
+      setDetailApplicants([]);
+      setDetailPresentIds([]);
+      return undefined;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const applicants = await loadApplicantsForWorkshop(session.workshopId);
+        const attendanceSnap = await getDocs(
+          collection(db, WORKSHOP_COLLECTION_NAME, session.workshopId, WORKSHOP_ATTENDANCE_SUBCOLLECTION)
+        );
+        const presentIds = attendanceSnap.docs.map((attendanceDoc) => {
+          const data = attendanceDoc.data() || {};
+          return data.user_id || data.uid || data.userId || attendanceDoc.id;
+        });
+        // Someone marked present who never registered still belongs in the list.
+        const known = new Set(applicants.map((person) => person.id));
+        const members = await ensureMembersLoaded();
+        const walkIns = presentIds
+          .filter((id) => !known.has(id))
+          .map((id) => {
+            const member = members.find((m) => m.id === id);
+            return member
+              ? { id, name: getMemberName(member), phone: getMemberPhone(member), email: getMemberEmail(member) }
+              : { id, name: id, phone: "", email: "" };
+          });
+        if (cancelled) return;
+        setDetailApplicants([...applicants, ...walkIns]);
+        setDetailPresentIds(presentIds);
+      } catch (error) {
+        console.error("Error loading registered trainees / attendance:", error);
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailSessionId]);
 
   const openScheduleModal = (session) => {
     setEditingSessionId(session.id);
@@ -398,12 +670,6 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
     }
   };
 
-  const openWorkshopPicker = () => {
-    setWorkshopPickerSearch("");
-    setShowWorkshopPicker(true);
-    void ensureWorkshopsLoaded();
-  };
-
   const closeWorkshopPicker = () => {
     setShowWorkshopPicker(false);
     setWorkshopPickerSearch("");
@@ -510,6 +776,7 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
           whatsappReminderSent: false,
           whatsappLastReminderSent: false,
           whatsappConfirmedIds: [],
+          completed: false,
           documents: [],
           emailSentAt: null,
           createdAt: serverTimestamp(),
@@ -558,19 +825,6 @@ export default function TrainingPage({ memberRecords = [], membersLoading = fals
       setFormError("Failed to save. Please try again.");
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleDeleteSession = async (session) => {
-    setDeletingId(session.id);
-    try {
-      await deleteDoc(doc(db, COLLECTION_NAME, session.id));
-      setSessions((prev) => prev.filter((item) => item.id !== session.id));
-    } catch (error) {
-      console.error("Error deleting training session:", error);
-      showToast("Failed to delete. Please try again.", "error");
-    } finally {
-      setDeletingId("");
     }
   };
 
@@ -773,129 +1027,38 @@ Please don't miss it — we look forward to your participation!`;
     }
   };
 
-  const opendocumentsModal = (session) => {
-    setdocumentsSession(session);
-    setMaterialForm(createEmptyMaterialForm());
-    setMaterialFormError("");
-  };
+  const handleSendTeamEmail = async (session) => {
+    if (!session) return;
 
-  const closedocumentsModal = () => {
-    setdocumentsSession(null);
-    setMaterialForm(createEmptyMaterialForm());
-    setMaterialFormError("");
-  };
-
-  const openUploadPicker = () => {
-    setUploadPickerSearch("");
-    setShowUploadPicker(true);
-  };
-
-  const closeUploadPicker = () => {
-    setShowUploadPicker(false);
-    setUploadPickerSearch("");
-  };
-
-  const handlePickTrainingForUpload = (session) => {
-    closeUploadPicker();
-    opendocumentsModal(session);
-  };
-
-  const updateMaterialForm = (field, value) => setMaterialForm((prev) => ({ ...prev, [field]: value }));
-
-  const handleAddMaterial = async (e) => {
-    e.preventDefault();
-    if (!documentsSession) return;
-
-    if (!materialForm.link.trim()) {
-      setMaterialFormError("Please paste the Drive/share link.");
-      return;
-    }
-
-    setMaterialFormError("");
-    setSavingMaterial(true);
-    try {
-      const newMaterial = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        title: materialForm.type,
-        type: materialForm.type,
-        link: materialForm.link.trim(),
-        addedAt: new Date().toISOString(),
-      };
-      const updateddocuments = [
-        ...(documentsSession.documents || []).filter((item) => item.type !== materialForm.type),
-        newMaterial,
-      ];
-      await updateDoc(doc(db, COLLECTION_NAME, documentsSession.id), { documents: updateddocuments });
-      setSessions((prev) =>
-        prev.map((item) => (item.id === documentsSession.id ? { ...item, documents: updateddocuments } : item))
-      );
-      setdocumentsSession((prev) => ({ ...prev, documents: updateddocuments }));
-      setMaterialForm(createEmptyMaterialForm());
-    } catch (error) {
-      console.error("Error adding material:", error);
-      setMaterialFormError("Failed to save. Please try again.");
-    } finally {
-      setSavingMaterial(false);
-    }
-  };
-
-  const handleRemoveMaterial = async (materialId) => {
-    if (!documentsSession) return;
-    const updateddocuments = (documentsSession.documents || []).filter((item) => item.id !== materialId);
-    try {
-      await updateDoc(doc(db, COLLECTION_NAME, documentsSession.id), { documents: updateddocuments });
-      setSessions((prev) =>
-        prev.map((item) => (item.id === documentsSession.id ? { ...item, documents: updateddocuments } : item))
-      );
-      setdocumentsSession((prev) => ({ ...prev, documents: updateddocuments }));
-    } catch (error) {
-      console.error("Error removing material:", error);
-      showToast("Failed to remove material.", "error");
-    }
-  };
-
-  const handleSendTeamEmail = async () => {
-    if (!documentsSession) return;
-
-    const recipients = getTeamEmailRecipients(documentsSession);
+    const recipients = getTeamEmailRecipients(session);
     if (recipients.length === 0) {
       showToast("Add at least one team email in the training's schedule details first.", "error");
       return;
     }
 
-    const documents = documentsSession.documents || [];
-    const findLink = (type) => documents.find((m) => m.type === type)?.link;
-    const feedbackLink = findLink("Feedback Form");
+    const documents = session.documents || [];
+    // Every link of a type (several videos/PPTs can be uploaded), one per line.
+    const findLink = (type) => documents.filter((m) => m.type === type && m.link).map((m) => m.link).join("\n");
     const updateLink = findLink("Members Training Update");
     const videoLink = findLink("Training Video");
+    const pptLink = findLink("Training PPT");
 
-    const missing = [
-      !feedbackLink && "Feedback Form",
-      !updateLink && "Members Training Update",
-      !videoLink && "Training Video",
-    ].filter(Boolean);
-    if (missing.length > 0) {
-      showToast(`Add the ${missing.join(", ")} link before emailing the team.`, "error");
+    if (!videoLink && !pptLink) {
+      showToast("Upload the training video or PPT before emailing the team.", "error");
       return;
     }
 
-    const dateTime = `${formatDateDisplay(documentsSession.date)}${
-      documentsSession.time && documentsSession.time !== "-" ? ` at ${documentsSession.time}` : ""
+    const dateTime = `${formatDateDisplay(session.date)}${
+      session.time && session.time !== "-" ? ` at ${session.time}` : ""
     }`;
     const bodyLines = [
       "Dear All,",
-      `I am pleased to inform you that the training session on "${documentsSession.topic}" was successfully conducted on ${dateTime}. The session went well, and participants were actively engaged throughout.`,
+      `I am pleased to inform you that the training session on "${session.topic}" was successfully conducted on ${dateTime}. The session went well, and participants were actively engaged throughout.`,
       "",
-      "A feedback form has been shared with all attendees to gather their insights and suggestions:",
-      `Feedback Form Link: ${feedbackLink}`,
-      "",
-      "Additionally, you can track the training progress and updates here:",
-      `Members Training Update Link: ${updateLink}`,
-      "",
-      `Training Video Link: ${videoLink}`,
-      "",
-      "We will review the feedback received and incorporate improvements in upcoming sessions.",
-      "",
+      "Additionally, you can find the training material here:",
+      ...(updateLink ? [`Members Training Update Link: ${updateLink}`, ""] : []),
+      ...(videoLink ? [`Training Video Link: ${videoLink}`, ""] : []),
+      ...(pptLink ? [`Training PPT Link: ${pptLink}`, ""] : []),
       "Regards,",
       "Training Team",
     ];
@@ -904,16 +1067,15 @@ Please don't miss it — we look forward to your participation!`;
     try {
       await sendTrainingEmail({
         recipients,
-        subject: `Training Update — ${documentsSession.topic} (${formatDateDisplay(documentsSession.date)})`,
+        subject: `Training Update — ${session.topic} (${formatDateDisplay(session.date)})`,
         body: bodyLines.join("\n"),
       });
 
       const sentAt = new Date().toISOString();
-      await updateDoc(doc(db, COLLECTION_NAME, documentsSession.id), { emailSentAt: sentAt });
+      await updateDoc(doc(db, COLLECTION_NAME, session.id), { emailSentAt: sentAt });
       setSessions((prev) =>
-        prev.map((item) => (item.id === documentsSession.id ? { ...item, emailSentAt: sentAt } : item))
+        prev.map((item) => (item.id === session.id ? { ...item, emailSentAt: sentAt } : item))
       );
-      setdocumentsSession((prev) => ({ ...prev, emailSentAt: sentAt }));
       showToast(`Email sent to ${recipients.length} recipient(s).`);
     } catch (error) {
       console.error("Error sending team email:", error);
@@ -924,53 +1086,147 @@ Please don't miss it — we look forward to your participation!`;
   };
 
 
-  const alldocuments = useMemo(
-    () =>
-      sortedSessions.flatMap((session) =>
-        (session.documents || []).map((material) => ({
-          ...material,
-          sessionId: session.id,
-          sessionTopic: session.topic,
-          sessionDate: session.date,
-        }))
-      ),
-    [sortedSessions]
+  const selectCell = (session) => (
+    <td style={{ width: 36 }}>
+      <input
+        type="checkbox"
+        className="ws-cb"
+        aria-label={`Select ${session.topic || "workshop"}`}
+        checked={selectedIds.has(session.id)}
+        onChange={() => toggleSelect(session.id)}
+      />
+    </td>
   );
 
-  const libraryTrainingOptions = useMemo(
-    () => ["All", ...Array.from(new Set(alldocuments.map((item) => item.sessionTopic))).sort((a, b) => a.localeCompare(b))],
-    [alldocuments]
-  );
+  const renderSessionCard = (session) => {
+    const status = getSessionStatus(session);
+    const trainees = session.__workshop ? session.__workshop.applicantCount : getTraineeCount(session);
+    const open = () => (session.__workshop ? handlePickWorkshop(session.__workshop) : setDetailSessionId(session.id));
+    return (
+      <div key={session.id} className="ws-card" onClick={open}>
+        <div className="ws-card-top">
+          <span className="ws-card-title">{session.topic || "-"}</span>
+          <span className={`training-status-badge ${status.toLowerCase()}`}>{status}</span>
+        </div>
+        <div className="ws-card-meta">{session.date ? formatDateDisplay(session.date) : "No date"}{session.time ? ` · ${session.time}` : ""}</div>
+        {(session.workshopOrganizer || session.workshopLocation) && (
+          <div className="ws-card-meta">{[session.workshopOrganizer, session.workshopLocation].filter(Boolean).join(" · ")}</div>
+        )}
+        <div className="ws-card-foot">
+          <span><FaUserFriends size={11} /> {trainees} trainees</span>
+          <span>{session.workshopFee || session.workshopFee === 0 ? `₹${session.workshopFee}` : "Free / -"}</span>
+        </div>
+      </div>
+    );
+  };
 
-  const filtereddocuments = useMemo(() => {
-    const term = librarySearch.trim().toLowerCase();
-    return alldocuments.filter((item) => {
-      if (libraryTypeFilter !== "All" && item.type !== libraryTypeFilter) return false;
-      if (libraryTrainingFilter !== "All" && item.sessionTopic !== libraryTrainingFilter) return false;
-      if (term && !item.title.toLowerCase().includes(term) && !item.sessionTopic.toLowerCase().includes(term)) return false;
-      return true;
-    });
-  }, [alldocuments, libraryTypeFilter, libraryTrainingFilter, librarySearch]);
-
-  const historyRows = useMemo(
-    () => [...sessions].sort((a, b) => String(b.date || "").localeCompare(String(a.date || ""))),
-    [sessions]
-  );
-
-  const filteredHistoryRows = useMemo(() => {
-    const term = historySearch.trim().toLowerCase();
-    if (!term) return historyRows;
-    return historyRows.filter((session) => {
-      const traineeNames = (session.attendees || []).map(getTraineeName).join(" ").toLowerCase();
+  const renderSessionRow = (session) => {
+    const status = getSessionStatus(session);
+    if (session.__workshop) {
+      const workshop = session.__workshop;
       return (
-        String(session.topic || "").toLowerCase().includes(term) ||
-        traineeNames.includes(term)
+        <tr key={session.id}>
+          {selectCell(session)}
+          <td>{session.date ? formatDateDisplay(session.date) : "-"}</td>
+          <td>{session.time || "-"}</td>
+          <td style={{ cursor: "pointer" }} onClick={() => handlePickWorkshop(workshop)} title="Open to schedule this workshop">
+            <div style={{ color: "#5f6f14", fontWeight: 700 }}>{session.topic || "-"}</div>
+            {(session.workshopOrganizer || session.workshopLocation) && (
+              <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                {[session.workshopOrganizer, session.workshopLocation].filter(Boolean).join(" · ")}
+              </div>
+            )}
+          </td>
+          <td>{session.workshopFee || session.workshopFee === 0 ? `₹${session.workshopFee}` : "-"}</td>
+          <td>
+            <span className="training-attendees-btn" title="Applicants">
+              <FaUserFriends size={11} />
+              {workshop.applicantCount}
+            </span>
+          </td>
+          <td>-</td>
+          <td>-</td>
+          <td>-</td>
+          <td>
+            <span className={`training-status-badge ${status.toLowerCase()}`}>{status}</span>
+          </td>
+        </tr>
       );
-    });
-  }, [historyRows, historySearch]);
+    }
+    return (
+      <tr key={session.id}>
+        {selectCell(session)}
+        <td>{formatDateDisplay(session.date)}</td>
+        <td>{session.time || "-"}</td>
+        <td style={{ cursor: "pointer" }} onClick={() => setDetailSessionId(session.id)} title="Open workshop">
+          <div style={{ color: "#5f6f14", fontWeight: 700 }}>{session.topic}</div>
+          {(session.workshopOrganizer || session.workshopLocation) && (
+            <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+              {[session.workshopOrganizer, session.workshopLocation].filter(Boolean).join(" · ")}
+            </div>
+          )}
+        </td>
+        <td>{session.workshopFee || session.workshopFee === 0 ? `₹${session.workshopFee}` : "-"}</td>
+        <td>
+          <button type="button" className="training-attendees-btn" onClick={() => setDetailSessionId(session.id)}>
+            <FaUserFriends size={11} />
+            {getTraineeCount(session)}
+          </button>
+          <button
+            type="button"
+            className="training-add-trainees-btn"
+            onClick={() => openAddTraineesModal(session)}
+            title="Search and add members from Users to this training"
+          >
+            <FaPlus size={9} />
+            Add
+          </button>
+        </td>
+        <td>
+          {session.meetingLink ? (
+            <a className="training-meeting-link" href={session.meetingLink} target="_blank" rel="noopener noreferrer">
+              <FaLink size={11} />
+              Join
+            </a>
+          ) : (
+            "-"
+          )}
+        </td>
+        <td>
+          <button type="button" className="training-documents-btn" onClick={() => { setDetailTab("documents"); setDetailSessionId(session.id); }} title="Open documents">
+            <FaFolderOpen size={11} />
+            {(session.documents || []).length}
+          </button>
+        </td>
+        <td>
+          <button
+            type="button"
+            className={`training-reminder-btn ${session.whatsappReminderSent ? "sent" : "pending"}`}
+            onClick={() => openReminderModal(session, "whatsappReminderSent")}
+            title={session.whatsappReminderSentAt ? `Last sent ${formatDateTimeDDMMMYYYY(session.whatsappReminderSentAt)} — click to review recipients` : "Click to review registered trainees and send a reminder"}
+          >
+            <FaWhatsapp size={11} />
+            WhatsApp Reminder
+          </button>
+          <button
+            type="button"
+            className={`training-reminder-btn ${session.whatsappLastReminderSent ? "sent" : "pending"}`}
+            onClick={() => openReminderModal(session, "whatsappLastReminderSent")}
+            title={session.whatsappLastReminderSentAt ? `Last sent ${formatDateTimeDDMMMYYYY(session.whatsappLastReminderSentAt)} — click to review recipients` : "Click to review registered trainees and send a final reminder"}
+          >
+            <FaWhatsapp size={11} />
+            WhatsApp Last Reminder
+          </button>
+        </td>
+        <td>
+          <span className={`training-status-badge ${status.toLowerCase()}`}>{status}</span>
+        </td>
+      </tr>
+    );
+  };
 
   return (
-    <div className="training-page">
+    <div className="member-list-page ws-page page-fill">
       <style>{`
         .training-page {
           padding: 20px;
@@ -1013,8 +1269,8 @@ Please don't miss it — we look forward to your participation!`;
           cursor: pointer;
         }
         .training-btn-primary {
-          background: #1976d2;
-          color: #fff;
+          background: #c2d45e;
+          color: #243014;
         }
         .training-btn-secondary {
           background: #f0fdfa;
@@ -1092,7 +1348,7 @@ Please don't miss it — we look forward to your participation!`;
           color: white;
           font-size: 1.4rem;
         }
-        .card-icon.blue { background: #1976d2; }
+        .card-icon.blue { background: #c2d45e; color: #243014; }
         .card-icon.orange { background: #fb8c00; }
         .card-icon.new { background: #43a047; }
         .card-icon.purple { background: #7c3aed; }
@@ -1126,8 +1382,8 @@ Please don't miss it — we look forward to your participation!`;
           min-width: 1100px;
         }
         .training-table th {
-          background: #2563eb;
-          color: #fff;
+          background: #c2d45e;
+          color: #243014;
           text-align: left;
           padding: 12px 14px;
           font-weight: 600;
@@ -1149,8 +1405,8 @@ Please don't miss it — we look forward to your participation!`;
           font-weight: 700;
         }
         .training-status-badge.upcoming {
-          background: #dbeafe;
-          color: #1d4ed8;
+          background: #e6eeb0;
+          color: #4a5a12;
         }
         .training-status-badge.completed {
           background: #dcfce7;
@@ -1160,7 +1416,7 @@ Please don't miss it — we look forward to your participation!`;
           display: inline-flex;
           align-items: center;
           gap: 6px;
-          color: #1976d2;
+          color: #5f6f14;
           font-weight: 600;
           text-decoration: none;
         }
@@ -1262,8 +1518,8 @@ Please don't miss it — we look forward to your participation!`;
           display: flex;
           align-items: center;
           justify-content: space-between;
-          background: linear-gradient(135deg, #0f766e, #1976d2);
-          color: #fff;
+          background: linear-gradient(135deg, #0f766e, #c2d45e);
+          color: #243014;
           border-top-left-radius: 16px;
           border-top-right-radius: 16px;
           position: sticky;
@@ -1382,7 +1638,7 @@ Please don't miss it — we look forward to your participation!`;
           font-family: inherit;
         }
         .training-add-member-input:focus {
-          border-color: #1976d2;
+          border-color: #c2d45e;
         }
         .training-add-member-results {
           position: absolute;
@@ -1430,8 +1686,8 @@ Please don't miss it — we look forward to your participation!`;
           padding: 10px 12px;
         }
         .training-message-preview.active {
-          border-color: #1976d2;
-          background: #eff6ff;
+          border-color: #c2d45e;
+          background: #f1f6d6;
         }
         .training-message-preview-label {
           font-size: 11px;
@@ -1442,7 +1698,7 @@ Please don't miss it — we look forward to your participation!`;
           margin-bottom: 6px;
         }
         .training-message-preview.active .training-message-preview-label {
-          color: #1976d2;
+          color: #5f6f14;
         }
         .training-message-preview pre {
           margin: 0;
@@ -1465,15 +1721,15 @@ Please don't miss it — we look forward to your participation!`;
           outline: none;
         }
         .training-message-preview-textarea:focus {
-          border-color: #1976d2;
+          border-color: #c2d45e;
         }
         .training-message-save-btn {
           margin-top: 8px;
           padding: 6px 14px;
           border-radius: 8px;
           border: none;
-          background: #1976d2;
-          color: #fff;
+          background: #c2d45e;
+          color: #243014;
           font-size: 12px;
           font-weight: 700;
           cursor: pointer;
@@ -1517,8 +1773,8 @@ Please don't miss it — we look forward to your participation!`;
           gap: 6px;
         }
         .training-view-tab.active {
-          color: #1976d2;
-          border-bottom-color: #1976d2;
+          color: #5f6f14;
+          border-bottom-color: #c2d45e;
         }
         .training-material-type-select {
           width: 100%;
@@ -1572,7 +1828,7 @@ Please don't miss it — we look forward to your participation!`;
           flex: 0 0 auto;
         }
         .training-material-open-link {
-          color: #1976d2;
+          color: #5f6f14;
           display: inline-flex;
         }
         .training-material-add-form {
@@ -1645,7 +1901,7 @@ Please don't miss it — we look forward to your participation!`;
           background: #f8fafc;
         }
         .training-member-row.selected {
-          background: #eff6ff;
+          background: #f1f6d6;
         }
         .training-member-name {
           font-weight: 600;
@@ -1667,15 +1923,15 @@ Please don't miss it — we look forward to your participation!`;
           gap: 6px;
           padding: 4px 10px;
           border-radius: 999px;
-          background: #eff6ff;
-          color: #1d4ed8;
+          background: #f1f6d6;
+          color: #4a5a12;
           font-size: 12px;
           font-weight: 600;
         }
         .training-chip button {
           border: none;
           background: none;
-          color: #1d4ed8;
+          color: #4a5a12;
           cursor: pointer;
           display: inline-flex;
         }
@@ -1724,6 +1980,61 @@ Please don't miss it — we look forward to your participation!`;
           color: #64748b;
           font-weight: 700;
         }
+        .ws-page { padding: 0 !important; background: #fff; color: #212529; min-height: calc(100vh - 64px); font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+        .ws-header { background: #fff; padding: 20px 32px 16px; display: flex; flex-direction: column; gap: 12px; }
+        .ws-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+        .ws-title-row { justify-content: space-between; }
+        .ws-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+        .ws-kpis { display: flex; flex-wrap: wrap; gap: 6px; }
+        .ws-kpi { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 12px 0 10px; border-radius: 14px; border: 1px solid transparent; font: inherit; font-size: 13px; font-weight: 500; white-space: nowrap; }
+        .ws-kpi::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+        .ws-kpi b { font-weight: 700; font-size: 15px; font-variant-numeric: tabular-nums; }
+        button.ws-kpi { cursor: pointer; transition: box-shadow .15s; }
+        button.ws-kpi:hover { box-shadow: 0 1px 4px rgba(0,0,0,.14); }
+        button.ws-kpi[aria-pressed="true"] { box-shadow: inset 0 0 0 2px currentColor; font-weight: 600; }
+        .ws-kpi.green { background: #e8f1d4; border-color: #d3e2a8; color: #3f5a14; }
+        .ws-kpi.amber { background: #fdf3e1; border-color: #f3dcae; color: #8a5300; }
+        .ws-kpi.blue { background: #e8f1fb; border-color: #c9dcf3; color: #0d5aa7; }
+        .ws-outline-btn { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 11px; border: 1px solid #dde1e7; background: #fff; border-radius: 6px; font: inherit; font-size: 13px; color: #334155; cursor: pointer; white-space: nowrap; }
+        .ws-outline-btn:hover { background: #f6f8fa; }
+        .ws-toolbar-group { border: 1px solid #dde1e7; border-left: none; border-radius: 6px; background: #fff; display: flex; align-items: stretch; margin-left: auto; }
+        .ws-toolbar-group > div:first-child { gap: 0 !important; }
+        .ws-toolbar-group button { border: none !important; border-left: 1px solid #dde1e7 !important; border-radius: 0 !important; height: 32px !important; }
+        .ws-toolbar-group > div:first-child > div:first-child button { border-radius: 6px 0 0 6px !important; }
+        .ws-toolbar-group > div:last-child button { border-radius: 0 6px 6px 0 !important; }
+        .ws-meta-row { justify-content: space-between; gap: 10px; }
+        .ws-meta-left, .ws-meta-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .ws-meta-right { flex-wrap: nowrap; gap: 6px; }
+        .ws-select { height: 30px; padding: 0 6px; border: 1px solid #dde1e7; border-radius: 6px; font: inherit; font-size: 12px; background: #fff; color: #334155; cursor: pointer; }
+        .ws-range { margin: 0 2px; font-size: 13px; color: #111827; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .ws-joined { display: flex; gap: 6px; }
+        .ws-joined:has(.is-active) { gap: 0; background: #dde1e7; border: 1px solid #dde1e7; border-radius: 6px; overflow: hidden; margin-left: 2px; }
+        .ws-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border: 1px solid #dde1e7; background: #fff; color: #475569; cursor: pointer; padding: 0; border-radius: 6px; }
+        .ws-icon-btn:disabled { background: #f8fafc; color: #cbd5e1; cursor: not-allowed; }
+        .ws-joined:has(.is-active) .ws-icon-btn { width: 36px; height: 34px; border: none; border-radius: 0; color: #64748b; }
+        .ws-icon-btn.is-active { background: #f1f6d6; color: #5f6f14; }
+        .ws-table-wrap { background: #fff; }
+        .ws-table-scroll { overflow: auto; max-height: 70vh; min-height: 200px; border-top: 1px solid #dde1e7; }
+        .ws-table { width: 100%; min-width: 980px; border-collapse: collapse; margin: 0; }
+        .ws-table th { height: 45px; padding: 0 10px; text-align: left; font-size: 13px; font-weight: 600; color: #243014; background: #c2d45e; border-bottom: none; white-space: nowrap; position: sticky; top: 0; z-index: 2; }
+        .ws-table td { min-height: 49px; padding: 8px 10px; border-top: none; border-bottom: 1px solid #dde1e7; font-size: 13px; color: #64748b; vertical-align: middle; }
+        .ws-table tbody tr:nth-child(even) td { background: #fff; }
+        .ws-table tbody tr:nth-child(odd) td { background: #f8fafc; }
+        .ws-table tbody tr.ws-group-row td { height: 40px; padding: 0 12px; background: #f1f5f9; color: #334155; font-size: 13px; font-weight: 600; cursor: pointer; }
+        .ws-table td.ws-empty { text-align: center; padding: 14px; color: #94a3b8; font-style: italic; font-size: 12px; background: #fff; }
+        .ws-count { color: #64748b; font-weight: 500; }
+        .ws-cb { width: 13px; height: 13px; margin: 0; accent-color: #c2d45e; cursor: pointer; vertical-align: middle; }
+        .ws-table th .ws-cb { width: 14px; height: 14px; accent-color: #000000; }
+        .ws-kanban-group { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: #f1f5f9; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; color: #334155; }
+        .ws-empty { text-align: center; padding: 14px; color: #94a3b8; font-style: italic; font-size: 12px; }
+        .ws-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin-top: 10px; }
+        .ws-card { background: #fff; border: 1px solid #dde1e7; border-radius: 8px; padding: 12px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; }
+        .ws-card:hover { border-color: #c2d45e; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+        .ws-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+        .ws-card-title { font-weight: 700; color: #5f6f14; font-size: 13.5px; }
+        .ws-card-meta { font-size: 12px; color: #64748b; }
+        .ws-card-foot { display: flex; justify-content: space-between; font-size: 12px; color: #334155; margin-top: 4px; }
+        @media (max-width: 767px) { .ws-header { padding: 12px 16px 10px; } }
       `}</style>
 
       {toast.show && (
@@ -1732,440 +2043,184 @@ Please don't miss it — we look forward to your participation!`;
         </div>
       )}
 
-      <div className="training-header">
-        <div>
-          <h2>Training</h2>
-          <p>Schedule weekly training sessions and upload documents.</p>
-        </div>
-        <div className="training-header-actions">
-          {activeView === "sessions" && (
-            <button
-              type="button"
-              className={`training-btn ${hasActiveFilters ? "training-btn-primary" : "training-btn-secondary"}`}
-              onClick={() => setShowFilters((prev) => !prev)}
-            >
-              <FaFilter size={12} />
-              Filters
-            </button>
-          )}
-          <button type="button" className="training-btn training-btn-secondary" onClick={openUploadPicker}>
-            <FaFolderOpen size={12} />
-            Upload Documents
-          </button>
-          {activeView === "sessions" && (
-            <button type="button" className="training-btn training-btn-primary" onClick={openWorkshopPicker}>
-              <FaPlus size={12} />
-              Schedule Workshop
+      <div className="ws-header page-header-band">
+        <div className="ws-row ws-title-row">
+          <div className="ws-title">
+            <h1>Workshops</h1>
+            {(
+              <div className="ws-kpis" role="group" aria-label="Quick filters">
+                <button type="button" className="ws-kpi green" aria-pressed="false" onClick={() => { setStatusFilters([]); setCurrentPage(1); }}><b>{counts.total.toLocaleString()}</b>Total workshops</button>
+                <button type="button" className="ws-kpi amber" aria-pressed={statusFilters.includes("Upcoming")} onClick={() => { toggleStatusFilter("Upcoming"); setCurrentPage(1); }}><b>{counts.upcoming.toLocaleString()}</b>Upcoming</button>
+                <button type="button" className="ws-kpi green" aria-pressed={statusFilters.includes("Completed")} onClick={() => { toggleStatusFilter("Completed"); setCurrentPage(1); }}><b>{counts.completed.toLocaleString()}</b>Completed</button>
+                <span className="ws-kpi blue"><b>{counts.totalAttendance.toLocaleString()}</b>Trainee slots</span>
+              </div>
+            )}
+          </div>
+          {(
+            <button type="button" className="ws-outline-btn" onClick={clearFilters}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
+              Reset Filters
             </button>
           )}
         </div>
-      </div>
 
-      <div className="training-view-tabs">
-        <button
-          type="button"
-          className={`training-view-tab ${activeView === "sessions" ? "active" : ""}`}
-          onClick={() => setActiveView("sessions")}
-        >
-          <FaChalkboardTeacher size={13} />
-          Training Sessions
-        </button>
-        <button
-          type="button"
-          className={`training-view-tab ${activeView === "library" ? "active" : ""}`}
-          onClick={() => setActiveView("library")}
-        >
-          <FaFolderOpen size={13} />
-          Documents Library
-        </button>
-        <button
-          type="button"
-          className={`training-view-tab ${activeView === "history" ? "active" : ""}`}
-          onClick={() => setActiveView("history")}
-        >
-          <FaHistory size={13} />
-          History
-        </button>
-      </div>
+        {(
+          <>
+            <div className="ws-row" style={{ gap: 8 }}>
+              <OdooSearchBar
+                variant="boxed"
+                value={topicSearch}
+                onChange={(e) => {
+                  setTopicSearch(e.target.value);
+                  setCurrentPage(1);
+                }}
+                placeholder="Search by topic..."
+                chips={[
+                  ...(postedRange ? [{
+                    key: "posted",
+                    label: `Posted: ${postedRange.from === postedRange.to ? formatDateDDMMMYYYY(postedRange.from) : `${formatDateDDMMMYYYY(postedRange.from)} – ${formatDateDDMMMYYYY(postedRange.to)}`}`,
+                    onRemove: () => { setPostedRange(null); setCurrentPage(1); },
+                  }] : []),
+                  ...statusFilters.map((v) => ({ key: `status-${v}`, label: v, onRemove: () => toggleStatusFilter(v) })),
+                  ...(sessionsGroupBy ? [{ key: "groupBy", label: `Group: ${groupByLabel(SESSIONS_GROUP_BY_OPTIONS, sessionsGroupBy)}`, onRemove: () => setSessionsGroupBy(null) }] : []),
+                ]}
+              />
+              <div className="ws-toolbar-group">
+                <OdooViewToolbar
+                  variant="boxed"
+                  quickFilters={[
+                    { key: "status-Upcoming", label: "Upcoming", active: statusFilters.includes("Upcoming"), onToggle: () => toggleStatusFilter("Upcoming") },
+                    { key: "status-Completed", label: "Completed", active: statusFilters.includes("Completed"), onToggle: () => toggleStatusFilter("Completed") },
+                  ]}
+                  groupByOptions={SESSIONS_GROUP_BY_OPTIONS}
+                  groupBy={sessionsGroupBy}
+                  onGroupByChange={(value) => {
+                    setSessionsGroupBy(value);
+                    setCurrentPage(1);
+                  }}
+                  showViewToggle={false}
+                />
+                <FavoritesMenu
+                  favorites={favorites}
+                  onApply={applyFavorite}
+                  onDelete={deleteFavorite}
+                  onSave={saveCurrentAsFavorite}
+                />
+              </div>
+            </div>
 
-      {activeView === "sessions" && showFilters && (
-        <div className="training-filter-row">
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-            <option value="All">All Statuses</option>
-            <option value="Upcoming">Upcoming</option>
-            <option value="Completed">Completed</option>
-          </select>
-          <input
-            type="text"
-            value={topicSearch}
-            onChange={(e) => setTopicSearch(e.target.value)}
-            placeholder="Search by topic..."
-          />
-          <button type="button" className="training-clear-filters-btn" onClick={clearFilters} disabled={!hasActiveFilters}>
-            <FaTimes size={11} />
-            Clear All
-          </button>
-        </div>
-      )}
-
-      {activeView === "sessions" && (
-      <>
-      <div className="stats-grid">
-        <div className="stat-card">
-          <div className="card-icon blue">
-            <FaChalkboardTeacher size={24} />
-          </div>
-          <div className="card-label">Total Sessions</div>
-          <div className="card-value">{counts.total.toLocaleString()}</div>
-        </div>
-        <div className="stat-card">
-          <div className="card-icon orange">
-            <FaCalendarCheck size={24} />
-          </div>
-          <div className="card-label">Upcoming</div>
-          <div className="card-value">{counts.upcoming.toLocaleString()}</div>
-        </div>
-        <div className="stat-card">
-          <div className="card-icon new">
-            <FaCheckCircle size={24} />
-          </div>
-          <div className="card-label">Completed</div>
-          <div className="card-value">{counts.completed.toLocaleString()}</div>
-        </div>
-        <div className="stat-card">
-          <div className="card-icon purple">
-            <FaUsers size={24} />
-          </div>
-          <div className="card-label">Total Trainee Slots</div>
-          <div className="card-value">{counts.totalAttendance.toLocaleString()}</div>
-        </div>
-      </div>
-
-      <div className="training-table-card">
-        <h3>Training Sessions ({filteredSessions.length})</h3>
-
-        {loading ? (
-          <SkeletonLoader rows={5} label="Loading training sessions…" />
-        ) : sessions.length === 0 ? (
-          <div className="training-empty">No training sessions added yet.</div>
-        ) : filteredSessions.length === 0 ? (
-          <div className="training-empty">No training sessions match these filters.</div>
-        ) : (
-          <table className="training-table">
-            <thead>
-              <tr>
-                <th>Date</th>
-                <th>Time</th>
-                <th>Workshop</th>
-                <th>Fee</th>
-                <th>Trainees</th>
-                <th>Meeting Link</th>
-                <th>Documents</th>
-                <th>Reminders</th>
-                <th>Status</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredSessions.map((session) => {
-                const status = getSessionStatus(session);
-                return (
-                  <tr key={session.id}>
-                    <td>{formatDateDisplay(session.date)}</td>
-                    <td>{session.time || "-"}</td>
-                    <td style={{ cursor: "pointer" }} onClick={() => openScheduleModal(session)} title="Click to edit">
-                      <div style={{ color: "#1976d2", fontWeight: 700 }}>{session.topic}</div>
-                      {(session.workshopOrganizer || session.workshopLocation) && (
-                        <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
-                          {[session.workshopOrganizer, session.workshopLocation].filter(Boolean).join(" · ")}
-                        </div>
-                      )}
-                    </td>
-                    <td>{session.workshopFee || session.workshopFee === 0 ? `₹${session.workshopFee}` : "-"}</td>
-                    <td>
-                      <button type="button" className="training-attendees-btn" onClick={() => openScheduleModal(session)}>
-                        <FaUserFriends size={11} />
-                        {(session.attendees || []).length}
-                      </button>
-                      <button
-                        type="button"
-                        className="training-add-trainees-btn"
-                        onClick={() => openAddTraineesModal(session)}
-                        title="Search and add members from Users to this training"
-                      >
-                        <FaPlus size={9} />
-                        Add
-                      </button>
-                    </td>
-                    <td>
-                      {session.meetingLink ? (
-                        <a className="training-meeting-link" href={session.meetingLink} target="_blank" rel="noopener noreferrer">
-                          <FaLink size={11} />
-                          Join
-                        </a>
-                      ) : (
-                        "-"
-                      )}
-                    </td>
-                    <td>
-                      <button type="button" className="training-documents-btn" onClick={() => opendocumentsModal(session)}>
-                        <FaFolderOpen size={11} />
-                        {(session.documents || []).length}
-                      </button>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className={`training-reminder-btn ${session.whatsappReminderSent ? "sent" : "pending"}`}
-                        onClick={() => openReminderModal(session, "whatsappReminderSent")}
-                        title={session.whatsappReminderSentAt ? `Last sent ${new Date(session.whatsappReminderSentAt).toLocaleString("en-IN")} — click to review recipients` : "Click to review registered trainees and send a reminder"}
-                      >
-                        <FaWhatsapp size={11} />
-                        WhatsApp Reminder
-                      </button>
-                      <button
-                        type="button"
-                        className={`training-reminder-btn ${session.whatsappLastReminderSent ? "sent" : "pending"}`}
-                        onClick={() => openReminderModal(session, "whatsappLastReminderSent")}
-                        title={session.whatsappLastReminderSentAt ? `Last sent ${new Date(session.whatsappLastReminderSentAt).toLocaleString("en-IN")} — click to review recipients` : "Click to review registered trainees and send a final reminder"}
-                      >
-                        <FaWhatsapp size={11} />
-                        WhatsApp Last Reminder
-                      </button>
-                    </td>
-                    <td>
-                      <span className={`training-status-badge ${status.toLowerCase()}`}>{status}</span>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="training-delete-btn"
-                        onClick={() => handleDeleteSession(session)}
-                        disabled={deletingId === session.id}
-                        title="Remove"
-                      >
-                        <FaTrashAlt size={11} />
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+            <div className="ws-row ws-meta-row">
+              <div className="ws-meta-left">
+                <SelectionActionMenu count={selectedIds.size} onExport={handleExportSelected} onClear={() => setSelectedIds(new Set())} />
+              </div>
+              <div className="ws-meta-right">
+                <select
+                  className="ws-select"
+                  aria-label="Records per page"
+                  value={rowsPerPage === Infinity ? "all" : rowsPerPage}
+                  onChange={(e) => {
+                    setRowsPerPage(e.target.value === "all" ? Infinity : Number(e.target.value));
+                    setCurrentPage(1);
+                  }}
+                >
+                  <option value="all">All</option>
+                  <option value={100}>100</option>
+                  <option value={500}>500</option>
+                </select>
+                <span className="ws-range">{rangeStart.toLocaleString()}–{rangeEnd.toLocaleString()} / {totalItems.toLocaleString()}</span>
+                <div className="ws-joined">
+                  <button type="button" className="ws-icon-btn" aria-label="Previous page" disabled={activePage <= 1} onClick={() => setCurrentPage(activePage - 1)}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+                  </button>
+                  <button type="button" className="ws-icon-btn" aria-label="Next page" disabled={activePage >= totalPages} onClick={() => setCurrentPage(activePage + 1)}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+                  </button>
+                </div>
+                <div className="ws-joined">
+                  <button type="button" className={`ws-icon-btn${viewMode === "list" ? " is-active" : ""}`} aria-label="List view" aria-pressed={viewMode === "list"} onClick={() => setViewMode("list")}>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+                  </button>
+                  <button type="button" className={`ws-icon-btn${viewMode === "kanban" ? " is-active" : ""}`} aria-label="Kanban view" aria-pressed={viewMode === "kanban"} onClick={() => setViewMode("kanban")}>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="4" width="4" height="16"/><rect x="10" y="4" width="4" height="10"/><rect x="16" y="4" width="4" height="13"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
         )}
       </div>
 
-      <div className="training-table-card" style={{ marginTop: "24px" }}>
-        <h3>Workshops ({workshops.length})</h3>
-
-        {workshopsLoading ? (
-          <SkeletonLoader rows={5} label="Loading workshops…" />
-        ) : workshops.length === 0 ? (
-          <div className="training-empty">No workshops with applicants found.</div>
-        ) : (
-          <table className="training-table">
-            <thead>
-              <tr>
-                <th>Title</th>
-                <th>Organizer</th>
-                <th>Location</th>
-                <th>Start Date</th>
-                <th>Fee</th>
-                <th>Applicants</th>
-                <th>Status</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {workshops.map((workshop) => {
-                const startDate = parseWorkshopDateTime(workshop.workshop_start_date).date;
-                return (
-                  <tr key={workshop.id}>
-                    <td style={{ color: "#1976d2", fontWeight: 700 }}>{workshop.workshop_title || "-"}</td>
-                    <td>{workshop.workshop_organizer || "-"}</td>
-                    <td>{workshop.workshop_location || "-"}</td>
-                    <td>{startDate ? formatDateDisplay(startDate) : "-"}</td>
-                    <td>{workshop.workshop_fee || workshop.workshop_fee === 0 ? `₹${workshop.workshop_fee}` : "-"}</td>
-                    <td>
-                      <span className="training-attendees-btn">
-                        <FaUserFriends size={11} />
-                        {workshop.applicantCount}
-                      </span>
-                    </td>
-                    <td>{workshop.workshop_status || "-"}</td>
-                    <td>
-                      <button type="button" className="training-btn training-btn-secondary" onClick={() => handlePickWorkshop(workshop)}>
-                        Schedule
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        )}
-      </div>
-      </>
-      )}
-
-      {activeView === "library" && (
-      <>
-      <div className="training-filter-row">
-        <input
-          type="text"
-          value={librarySearch}
-          onChange={(e) => setLibrarySearch(e.target.value)}
-          placeholder="Search documents or training..."
-        />
-        <select value={libraryTypeFilter} onChange={(e) => setLibraryTypeFilter(e.target.value)}>
-          <option value="All">All Types</option>
-          {MATERIAL_TYPES.map((type) => (
-            <option key={type} value={type}>
-              {type}
-            </option>
-          ))}
-        </select>
-        <select value={libraryTrainingFilter} onChange={(e) => setLibraryTrainingFilter(e.target.value)}>
-          {libraryTrainingOptions.map((topic) => (
-            <option key={topic} value={topic}>
-              {topic === "All" ? "All Trainings" : topic}
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          className="training-clear-filters-btn"
-          onClick={() => {
-            setLibrarySearch("");
-            setLibraryTypeFilter("All");
-            setLibraryTrainingFilter("All");
-          }}
-          disabled={!librarySearch && libraryTypeFilter === "All" && libraryTrainingFilter === "All"}
-        >
-          <FaTimes size={11} />
-          Clear All
-        </button>
-      </div>
-
-      <div className="stats-grid">
-        <div className="stat-card">
-          <div className="card-icon blue">
-            <FaFolderOpen size={24} />
-          </div>
-          <div className="card-label">Total documents</div>
-          <div className="card-value">{alldocuments.length.toLocaleString()}</div>
-        </div>
-        <div className="stat-card">
-          <div className="card-icon orange">
-            <FaChalkboardTeacher size={24} />
-          </div>
-          <div className="card-label">Trainings With documents</div>
-          <div className="card-value">{(libraryTrainingOptions.length - 1).toLocaleString()}</div>
-        </div>
-      </div>
-
-      <div className="training-table-card">
-        <h3>Documents Library ({filtereddocuments.length})</h3>
-
-        {loading ? (
-          <SkeletonLoader rows={5} label="Loading documents…" />
-        ) : alldocuments.length === 0 ? (
-          <div className="training-empty">No documents added to any training yet.</div>
-        ) : filtereddocuments.length === 0 ? (
-          <div className="training-empty">No documents match these filters.</div>
-        ) : (
-          <table className="training-table">
-            <thead>
-              <tr>
-                <th>Training</th>
-                <th>Training Date</th>
-                <th>Material</th>
-                <th>Type</th>
-                <th>Added</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtereddocuments.map((material) => (
-                <tr key={`${material.sessionId}-${material.id}`}>
-                  <td>{material.sessionTopic}</td>
-                  <td>{formatDateDisplay(material.sessionDate)}</td>
-                  <td>{material.title}</td>
-                  <td>
-                    <span className="training-material-type-badge">{material.type}</span>
-                  </td>
-                  <td>{material.addedAt ? formatDateDisplay(material.addedAt.slice(0, 10)) : "-"}</td>
-                  <td>
-                    <a className="training-meeting-link" href={material.link} target="_blank" rel="noopener noreferrer">
-                      <FaExternalLinkAlt size={11} />
-                      Open
-                    </a>
-                  </td>
-                </tr>
+      {(
+        <div className="ws-table-wrap">
+          {loading || workshopsLoading ? (
+            <TableLoadingSpinner label="Loading workshops…" />
+          ) : viewMode === "kanban" ? (
+            <div style={{ padding: "12px 32px" }}>
+              {sections.map((section) => (
+                <div key={section.key} style={{ marginBottom: 12 }}>
+                  <div className="ws-kanban-group" onClick={() => toggleGroupCollapsed(section.key)}>
+                    {section.level > 0 && <span style={{ display: "inline-block", width: section.level * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", transform: !section.open ? "rotate(-90deg)" : "none" }}>▾</span>
+                    {section.label} <span className="ws-count">({section.total})</span>
+                  </div>
+                  {section.items && (
+                    section.items.length === 0 ? (
+                      <div className="ws-empty">{hasActiveFilters ? "No workshops match these filters." : section.empty}</div>
+                    ) : (
+                      <div className="ws-card-grid">{section.items.map(renderSessionCard)}</div>
+                    )
+                  )}
+                </div>
               ))}
-            </tbody>
-          </table>
-        )}
-      </div>
-      </>
-      )}
-
-      {activeView === "history" && (
-        <div className="training-table-card">
-          <div className="training-filter-row" style={{ marginBottom: "16px" }}>
-            <input
-              type="text"
-              value={historySearch}
-              onChange={(e) => setHistorySearch(e.target.value)}
-              placeholder="Search by training topic or trainee name..."
-              style={{ minWidth: "280px" }}
-            />
-          </div>
-          <h3>Training History ({filteredHistoryRows.length})</h3>
-
-          {loading ? (
-            <SkeletonLoader rows={5} label="Loading history…" />
-          ) : filteredHistoryRows.length === 0 ? (
-            <div className="training-empty">No training history yet.</div>
+            </div>
           ) : (
-            <table className="training-table">
-              <thead>
-                <tr>
-                  <th>Date</th>
-                  <th>Training</th>
-                  <th>Trainer</th>
-                  <th>Trainees</th>
-                  <th>Documents Uploaded</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredHistoryRows.map((session) => (
-                  <tr key={session.id}>
-                    <td>{formatDateDisplay(session.date)}</td>
-                    <td>{session.topic}</td>
-                    <td>{session.trainer || "-"}</td>
-                    <td>
-                      {(session.attendees || []).length === 0
-                        ? "-"
-                        : (session.attendees || []).map(getTraineeName).join(", ")}
-                    </td>
-                    <td>
-                      {(session.documents || []).length === 0 ? (
-                        "-"
-                      ) : (
-                        <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                          {session.documents.map((m) => (
-                            <a key={m.id} href={m.link} target="_blank" rel="noopener noreferrer" style={{ color: "#1976d2" }}>
-                              [{m.type}] {m.title}
-                            </a>
-                          ))}
-                        </div>
-                      )}
-                    </td>
+            <div className="ws-table-scroll">
+              <table className="training-table ws-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 36 }}>
+                      <input
+                        type="checkbox"
+                        className="ws-cb"
+                        aria-label="Select all workshops"
+                        checked={allRowsSelected}
+                        ref={(el) => { if (el) el.indeterminate = someRowsSelected; }}
+                        onChange={toggleSelectAll}
+                      />
+                    </th>
+                    <th>Date</th>
+                    <th>Time</th>
+                    <th>Workshop</th>
+                    <th>Fee</th>
+                    <th>Trainees</th>
+                    <th>Meeting Link</th>
+                    <th>Documents</th>
+                    <th>Reminders</th>
+                    <th>Status</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {sections.map((section) => (
+                    <Fragment key={section.key}>
+                      <tr className="ws-group-row">
+                        <td colSpan={10} onClick={() => toggleGroupCollapsed(section.key)}>
+                          {section.level > 0 && <span style={{ display: "inline-block", width: section.level * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", marginRight: 8, transform: !section.open ? "rotate(-90deg)" : "none" }}>▾</span>
+                          {section.label} <span className="ws-count">({section.total})</span>
+                        </td>
+                      </tr>
+                      {section.items && (
+                        section.items.length === 0 ? (
+                          <tr>
+                            <td colSpan={10} className="ws-empty">{hasActiveFilters ? "No workshops match these filters." : section.empty}</td>
+                          </tr>
+                        ) : (
+                          section.items.map(renderSessionRow)
+                        )
+                      )}
+                    </Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       )}
@@ -2207,8 +2262,8 @@ Please don't miss it — we look forward to your participation!`;
                       <div><strong>Location:</strong> {selectedWorkshop.workshop_location || "-"}</div>
                       <div><strong>Speakers:</strong> {selectedWorkshop.workshop_speakers || "-"}</div>
                       <div>
-                        <strong>Workshop Dates:</strong> {selectedWorkshop.workshop_start_date || "-"}
-                        {selectedWorkshop.workshop_end_date ? ` to ${selectedWorkshop.workshop_end_date}` : ""}
+                        <strong>Workshop Dates:</strong> {formatDateText(selectedWorkshop.workshop_start_date)}
+                        {selectedWorkshop.workshop_end_date ? ` to ${formatDateText(selectedWorkshop.workshop_end_date)}` : ""}
                       </div>
                       {selectedWorkshop.workshop_website && (
                         <div>
@@ -2373,7 +2428,7 @@ Please don't miss it — we look forward to your participation!`;
                 {workshopsLoading ? (
                   <SkeletonLoader rows={3} compact label="Loading workshops…" />
                 ) : filteredWorkshopsForPicker.length === 0 ? (
-                  <div className="training-empty">No workshops with applicants found.</div>
+                  <div className="training-empty">No workshops found.</div>
                 ) : (
                   filteredWorkshopsForPicker.map((workshop) => (
                     <div key={workshop.id} className="training-member-row" onClick={() => handlePickWorkshop(workshop)}>
@@ -2387,140 +2442,6 @@ Please don't miss it — we look forward to your participation!`;
                       </div>
                     </div>
                   ))
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showUploadPicker && (
-        <div className="modal-overlay" onClick={closeUploadPicker}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()} style={{ width: "min(480px, 100%)" }}>
-            <div className="modal-panel-header">
-              <h3>Select Training To Upload Documents</h3>
-              <button type="button" className="modal-close-btn" onClick={closeUploadPicker} title="Close">
-                <FaTimes />
-              </button>
-            </div>
-            <div className="modal-panel-body">
-              <div className="training-member-search" style={{ marginBottom: "12px" }}>
-                <FaSearch size={13} />
-                <input
-                  type="text"
-                  autoFocus
-                  value={uploadPickerSearch}
-                  onChange={(e) => setUploadPickerSearch(e.target.value)}
-                  placeholder="Search training by topic..."
-                />
-              </div>
-              <div className="training-member-list" style={{ maxHeight: "320px" }}>
-                {uploadPickerSessions.length === 0 ? (
-                  <div className="training-empty">No trainings match your search.</div>
-                ) : (
-                  uploadPickerSessions.map((session) => (
-                    <div key={session.id} className="training-member-row" onClick={() => handlePickTrainingForUpload(session)}>
-                      <div>
-                        <div className="training-member-name">{session.topic}</div>
-                        <div className="training-member-phone">
-                          {formatDateDisplay(session.date)} · {(session.documents || []).length} doc(s) uploaded
-                        </div>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {documentsSession && (
-        <div className="modal-overlay" onClick={closedocumentsModal}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()} style={{ width: "min(520px, 100%)" }}>
-            <div className="modal-panel-header">
-              <h3>Documents - {documentsSession.topic}</h3>
-              <button type="button" className="modal-close-btn" onClick={closedocumentsModal} title="Close">
-                <FaTimes />
-              </button>
-            </div>
-            <div className="modal-panel-body">
-              <div className="training-attendees-list">
-                {(documentsSession.documents || []).length === 0 ? (
-                  <div style={{ fontSize: "13px", color: "#94a3b8" }}>No documents added yet.</div>
-                ) : (
-                  documentsSession.documents.map((material) => (
-                    <div key={material.id} className="training-material-row">
-                      <div className="training-material-info">
-                        <span className="training-material-type-badge">{material.type}</span>
-                        <span className="training-material-title" title={material.title}>
-                          {material.title}
-                        </span>
-                      </div>
-                      <div className="training-material-actions">
-                        <a
-                          className="training-material-open-link"
-                          href={material.link}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          title="Open"
-                        >
-                          <FaExternalLinkAlt size={13} />
-                        </a>
-                        <button
-                          type="button"
-                          className="training-attendee-remove"
-                          onClick={() => handleRemoveMaterial(material.id)}
-                          title="Remove"
-                        >
-                          <FaTimes size={13} />
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <form className="training-material-add-form" onSubmit={handleAddMaterial}>
-                <select
-                  className="training-material-type-select"
-                  value={materialForm.type}
-                  onChange={(e) => updateMaterialForm("type", e.target.value)}
-                >
-                  {MATERIAL_TYPES.map((type) => (
-                    <option key={type} value={type}>
-                      {type}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={materialForm.link}
-                  onChange={(e) => updateMaterialForm("link", e.target.value)}
-                  placeholder="Paste the Google Drive / share link..."
-                />
-                {materialFormError && <div className="training-error">{materialFormError}</div>}
-                <button type="submit" className="training-btn training-btn-primary" disabled={savingMaterial}>
-                  <FaPlus size={11} />
-                  {savingMaterial ? "Saving..." : "Add Material"}
-                </button>
-              </form>
-
-              <div style={{ marginTop: "18px", paddingTop: "16px", borderTop: "1px solid #e2e8f0" }}>
-                <button
-                  type="button"
-                  className="training-btn training-btn-secondary"
-                  onClick={handleSendTeamEmail}
-                  disabled={sendingEmail}
-                  style={{ width: "100%", justifyContent: "center" }}
-                >
-                  <FaEnvelope size={12} />
-                  {sendingEmail ? "Sending..." : "Email Documents To Team"}
-                </button>
-                {documentsSession.emailSentAt && (
-                  <div style={{ fontSize: "12px", color: "#64748b", marginTop: "8px", textAlign: "center" }}>
-                    Last sent {new Date(documentsSession.emailSentAt).toLocaleString("en-IN")}
-                  </div>
                 )}
               </div>
             </div>
@@ -2633,6 +2554,38 @@ Please don't miss it — we look forward to your participation!`;
             </div>
           </div>
         </div>
+      )}
+
+      {detailSessionId && sessions.find((item) => item.id === detailSessionId) && (
+        <WorkshopDetailModal
+          key={detailSessionId}
+          session={sessions.find((item) => item.id === detailSessionId)}
+          completed={getSessionStatus(sessions.find((item) => item.id === detailSessionId)) === "Completed"}
+          members={allMembers}
+          registered={detailApplicants}
+          presentIds={detailPresentIds}
+          initialTab={detailTab}
+          onClose={() => { setDetailSessionId(null); setDetailTab("overview"); }}
+          onPatch={patchSession}
+          onDocumentAdded={(sessionId, document) =>
+            setSessions((prev) =>
+              prev.map((item) =>
+                item.id === sessionId && !(item.documents || []).some((d) => d.id === document.id)
+                  ? { ...item, documents: [...(item.documents || []), document] }
+                  : item
+              )
+            )
+          }
+          onEditDetails={openScheduleModal}
+          onEmailTeam={handleSendTeamEmail}
+          sendingTeamEmail={sendingEmail}
+          pager={{
+            index: detailNavIndex,
+            total: detailNavSessions.length,
+            onPrev: (tab) => goToDetailSession(detailNavIndex - 1, tab),
+            onNext: (tab) => goToDetailSession(detailNavIndex + 1, tab),
+          }}
+        />
       )}
 
       {addTraineesModal && (

@@ -1,5 +1,5 @@
 // src/pages/PartnerAgentListPage.jsx
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback, Fragment } from "react";
 import {
   collection,
   db,
@@ -10,16 +10,33 @@ import {
   serverTimestamp,
   Timestamp,
 } from "../firestoreClient";
-import FilterSidebar from "../components/FilterSidebar";
 import SkeletonLoader from "../components/SkeletonLoader";
+import OdooSearchBar from "../components/OdooSearchBar";
+import OdooViewToolbar from "../components/OdooViewToolbar";
+import FilterAccordionList from "../components/FilterAccordionList";
+import { formatDateDDMMMYYYY, formatDateText } from "../utils/dateFormat";
+import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
+import useCollapsedGroups from '../hooks/useCollapsedGroups';
+import RecordPager from "../components/RecordPager";
+
+const AGENT_FILTER_LABELS = { city: "City", district: "District", state: "State", rating: "Rating" };
+const AGENT_GROUP_BY_OPTIONS = [
+  { key: "city", label: "City" },
+  { key: "district", label: "District" },
+  { key: "state", label: "State" },
+  { key: "rating", label: "Rating" },
+];
 
 export default function PartnerAgentListPage() {
   const [agents, setAgents] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [filters, setFilters] = useState({});
+  const [filters, setFilters] = useState({ city: [], district: [], state: [], rating: [] });
   const [searchTerm, setSearchTerm] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
   const [rowsPerPage, setRowsPerPage] = useState(100);
+  const [groupBy, setGroupBy] = useState(null);
+  const { collapsedGroups, toggleGroupCollapsed } = useCollapsedGroups(groupBy);
+  const [kanbanView, setKanbanView] = useState("list");
 
   // Modal states
   const [selectedAgent, setSelectedAgent] = useState(null);
@@ -29,26 +46,6 @@ export default function PartnerAgentListPage() {
   const [notesLoading, setNotesLoading] = useState(false);
   const [toast, setToast] = useState({ show: false, message: "", type: "success" });
 
-  // Format Date Helper
-  const formatDateDDMMMYYYY = (dateInput) => {
-    if (!dateInput) return "-";
-    let date;
-    if (typeof dateInput === "string" && dateInput.includes("-")) {
-      date = new Date(dateInput + "T00:00:00");
-    } else if (dateInput.toDate) {
-      date = dateInput.toDate();
-    } else if (dateInput instanceof Date) {
-      date = dateInput;
-    } else {
-      return "-";
-    }
-    if (isNaN(date.getTime())) return "-";
-    return date.toLocaleDateString("en-GB", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    });
-  };
 
   const showToast = (message, type = "success") => {
     setToast({ show: true, message, type });
@@ -92,26 +89,32 @@ export default function PartnerAgentListPage() {
     });
 
     return {
-      cityOptions: ["All", ...Array.from(cities).sort()],
-      districtOptions: ["All", ...Array.from(districts).sort()],
-      stateOptions: ["All", ...Array.from(states).sort()],
-      ratingOptions: ["All", ...Array.from(ratings).sort()],
+      cityOptions: Array.from(cities).sort(),
+      districtOptions: Array.from(districts).sort(),
+      stateOptions: Array.from(states).sort(),
+      ratingOptions: Array.from(ratings).sort(),
     };
   }, [agents]);
 
-  const options = { city: cityOptions, district: districtOptions, state: stateOptions, rating: ratingOptions };
-  const filterKeys = ["city", "district","rating", "state"];
+  const filterOptions = { city: cityOptions, district: districtOptions, state: stateOptions, rating: ratingOptions };
+  const filterKeys = ["city", "district", "state", "rating"];
 
-  const handleFilterChange = (key, value) => {
-    setFilters(prev => ({
-      ...prev,
-      [key]: value === "All" ? undefined : value
-    }));
+  const toggleFilter = (key, value) => {
+    setFilters(prev => {
+      const current = prev[key] || [];
+      const next = current.includes(value) ? current.filter(v => v !== value) : [...current, value];
+      return { ...prev, [key]: next };
+    });
+    setCurrentPage(1);
+  };
+
+  const setFilterValues = (key, values) => {
+    setFilters(prev => ({ ...prev, [key]: values }));
     setCurrentPage(1);
   };
 
   const clearFilters = () => {
-    setFilters({});
+    setFilters({ city: [], district: [], state: [], rating: [] });
     setSearchTerm("");
     setCurrentPage(1);
   };
@@ -121,10 +124,10 @@ export default function PartnerAgentListPage() {
   // the detail modal's notes field, causing visible input lag.
   const filteredAgents = useMemo(() => {
   let filteredAgents = agents.filter(agent => {
-    if (filters.city && agent.city !== filters.city) return false;
-    if (filters.district && agent.district !== filters.district) return false;
-    if (filters.state && agent.state !== filters.state) return false;
-    if (filters.rating && agent.rating !== filters.rating) return false;
+    if (filters.city?.length && !filters.city.includes(agent.city)) return false;
+    if (filters.district?.length && !filters.district.includes(agent.district)) return false;
+    if (filters.state?.length && !filters.state.includes(agent.state)) return false;
+    if (filters.rating?.length && !filters.rating.includes(agent.rating)) return false;
 
     if (searchTerm.trim()) {
       const term = searchTerm.toLowerCase().trim();
@@ -157,6 +160,56 @@ export default function PartnerAgentListPage() {
     ? filteredAgents
     : filteredAgents.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage);
 
+  // Grouping is applied within the current page's rows (not virtualized),
+  // matching the same pattern used on Recruitment/Projects/TempStaff pages.
+  const groupedRows = useMemo(() => {
+    if (!groupBy) return null;
+    const getLabel = (agent, groupBy) => {
+      const raw = agent[groupBy];
+      return raw && String(raw).trim() ? String(raw).trim() : "Unspecified";
+    };
+    const groups = new Map();
+    for (const agent of currentRows) {
+      for (const label of multiGroupLabels(agent, groupBy, getLabel)) {
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(agent);
+      }
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [groupBy, currentRows]);
+
+  const filterChips = [
+    ...filterKeys.flatMap((key) =>
+      (filters[key] || []).map((value) => ({
+        key: `${key}-${value}`,
+        label: value,
+        onRemove: () => toggleFilter(key, value),
+      }))
+    ),
+    ...(groupBy ? [{ key: "groupBy", label: `Group: ${groupByLabel(AGENT_GROUP_BY_OPTIONS, groupBy)}`, onRemove: () => setGroupBy(null) }] : []),
+  ];
+
+  const advancedFiltersPanel = (
+    <div>
+      <FilterAccordionList
+        sections={filterKeys.map((key) => ({
+          key,
+          label: AGENT_FILTER_LABELS[key],
+          options: filterOptions[key],
+          selected: filters[key] || [],
+          onChange: (values) => setFilterValues(key, values),
+        }))}
+      />
+      <button
+        type="button"
+        onClick={clearFilters}
+        style={{ marginTop: "12px", width: "100%", padding: "8px", borderRadius: "6px", border: "1px solid #e2e8f0", background: "#f8fafc", color: "#475569", fontWeight: 600, fontSize: "12.5px", cursor: "pointer" }}
+      >
+        Clear All
+      </button>
+    </div>
+  );
+
   // Load the selected agent's interaction history when the interaction tab is open.
   useEffect(() => {
     if (!selectedAgent || activeTab !== "interaction") return;
@@ -173,7 +226,7 @@ export default function PartnerAgentListPage() {
           return {
             id: doc.id,
             date: data.createdAt
-              ? data.createdAt.toDate().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+              ? formatDateDDMMMYYYY(data.createdAt)
               : "Unknown",
             contactPerson: data.contactPerson || selectedAgent.full_name,
             notes: data.notes || "-",
@@ -194,14 +247,41 @@ export default function PartnerAgentListPage() {
   }, [selectedAgent, activeTab]);
 
   // Modal Handlers
-  const openModal = (agent) => {
+  const openModal = useCallback((agent) => {
     setSelectedAgent(agent);
     setActiveTab("personal");
     setNewNotesList([]);
     setSavedNotes([]);
-  };
+  }, []);
 
   const closeModal = () => setSelectedAgent(null);
+
+  // "‹ 1 of N ›" in the detail popup steps through the records in the order shown
+  // on screen: every filtered+sorted record across all pages, or — with Group By —
+  // the rows of this page's expanded groups, top to bottom (each record once).
+  const navList = useMemo(() => {
+    if (!groupedRows) return filteredAgents;
+    const seen = new Set();
+    const list = [];
+    for (const { items } of nestGroups(groupedRows, collapsedGroups.has)) {
+      for (const agent of items || []) {
+        if (seen.has(agent.id)) continue;
+        seen.add(agent.id);
+        list.push(agent);
+      }
+    }
+    return list;
+  }, [groupedRows, collapsedGroups, filteredAgents]);
+  const navIndex = useMemo(
+    () => (selectedAgent ? navList.findIndex((agent) => agent.id === selectedAgent.id) : -1),
+    [navList, selectedAgent]
+  );
+  const showPrevAgent = useCallback(() => {
+    if (navIndex > 0) openModal(navList[navIndex - 1]);
+  }, [navIndex, navList, openModal]);
+  const showNextAgent = useCallback(() => {
+    if (navIndex >= 0 && navIndex < navList.length - 1) openModal(navList[navIndex + 1]);
+  }, [navIndex, navList, openModal]);
 
   const addNewNote = () => {
     setNewNotesList(prev => [...prev, {
@@ -257,7 +337,7 @@ export default function PartnerAgentListPage() {
         return {
           id: doc.id,
           date: d.createdAt
-            ? d.createdAt.toDate().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+            ? formatDateDDMMMYYYY(d.createdAt)
             : "Unknown",
           contactPerson: d.contactPerson || selectedAgent.full_name,
           notes: d.notes || "-",
@@ -274,7 +354,18 @@ export default function PartnerAgentListPage() {
     }
   };
 
-  const filterData = { filters, handleFilterChange, clearFilters, options };
+  const renderAgentRow = (agent) => (
+    <tr
+      key={agent.id}
+      onClick={() => openModal(agent)}
+      style={{ cursor: "pointer", borderBottom: "1px solid #eee" }}
+    >
+      <td style={{ padding: "12px" }}>{agent.full_name || "-"}</td>
+      <td style={{ padding: "12px" }}>{agent.phone_number || "-"}</td>
+      <td style={{ padding: "12px" }}>{agent.email || "-"}</td>
+      <td style={{ padding: "12px" }}>{agent.state || "-"}</td>
+    </tr>
+  );
 
   return (
     <div className="member-list-page with-filters">
@@ -289,39 +380,35 @@ export default function PartnerAgentListPage() {
           marginBottom: "20px"
         }}>
           <div style={{
-            backgroundColor: "#dbeafe",
-            color: "#1976d2",
+            backgroundColor: "#e6eeb0",
+            color: "#5f6f14",
             padding: "12px 24px",
             borderRadius: "12px",
             fontSize: "20px",
             fontWeight: "700",
             minWidth: "220px",
             textAlign: "center",
-            border: "3px solid #1976d2",
+            border: "3px solid #c2d45e",
           }}>
             Total Agents: <strong>{loading ? "—" : totalItems}</strong>
           </div>
         </div>
 
-        <div className="search-box-container" style={{ maxWidth: "600px", width: "100%" }}>
-          <input
-            type="text"
-            placeholder="Search by name, phone, email, city, district..."
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flex: "1", maxWidth: "760px" }}>
+          <OdooSearchBar
             value={searchTerm}
-            onChange={(e) => {
-              setSearchTerm(e.target.value);
-              setCurrentPage(1);
-            }}
-            style={{
-              padding: "15px 19px",
-              width: "100%",
-              borderRadius: "8px",
-              border: "1px solid #ccc",
-              fontSize: "17px",
-              backgroundColor: "white",
-              color: "black"
-            }}
-            autoFocus
+            onChange={(e) => { setSearchTerm(e.target.value); setCurrentPage(1); }}
+            placeholder="Search by name, phone, email, city, district..."
+            chips={filterChips}
+          />
+          <OdooViewToolbar
+            quickFilters={[]}
+            advancedContent={advancedFiltersPanel}
+            groupByOptions={AGENT_GROUP_BY_OPTIONS}
+            groupBy={groupBy}
+            onGroupByChange={setGroupBy}
+            view={kanbanView}
+            onViewChange={setKanbanView}
           />
         </div>
       </div>
@@ -334,6 +421,36 @@ export default function PartnerAgentListPage() {
             </div>
           ) : (
             <>
+              {currentRows.length === 0 ? (
+                <div style={{ textAlign: "center", padding: "80px", color: "#666", fontSize: "18px" }}>
+                  {searchTerm || filterKeys.some((k) => filters[k]?.length)
+                    ? "No agents found matching your criteria"
+                    : "No partner agents registered yet"}
+                </div>
+              ) : kanbanView === "kanban" ? (
+                <div>
+                  {groupedRows
+                    ? nestGroups(groupedRows, collapsedGroups.has).map(({ key: label, label: groupTitle, level: groupLevel, count: groupCount, open: groupOpen, items: items }) => (
+                        <div key={label} style={{ marginBottom: "20px" }}>
+                          <div onClick={() => toggleGroupCollapsed(label)} style={{ fontWeight: 700, fontSize: "14px", color: "#334155", marginBottom: "10px", cursor: "pointer", userSelect: "none" }}>
+                            {groupLevel > 0 && <span style={{ display: "inline-block", width: groupLevel * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", marginRight: "8px", transform: !groupOpen ? "rotate(-90deg)" : "none" }}>▾</span>{groupTitle} <span style={{ fontWeight: 500, color: "#94a3b8" }}>({groupCount})</span>
+                          </div>
+                          <div style={{ display: !items ? "none" : "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "16px" }}>
+                            {(items || []).map((agent) => (
+                              <AgentCard key={agent.id} agent={agent} onClick={() => openModal(agent)} />
+                            ))}
+                          </div>
+                        </div>
+                      ))
+                    : (
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "16px" }}>
+                        {currentRows.map((agent) => (
+                          <AgentCard key={agent.id} agent={agent} onClick={() => openModal(agent)} />
+                        ))}
+                      </div>
+                    )}
+                </div>
+              ) : (
               <div style={{
                 height: "70vh",
                 minHeight: "400px",
@@ -358,31 +475,22 @@ export default function PartnerAgentListPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {currentRows.length === 0 ? (
-                      <tr>
-                        <td colSpan="6" style={{ textAlign: "center", padding: "80px", color: "#666", fontSize: "18px" }}>
-                          {searchTerm || Object.keys(filters).length > 0
-                            ? "No agents found matching your criteria"
-                            : "No partner agents registered yet"}
-                        </td>
-                      </tr>
-                    ) : (
-                      currentRows.map((agent) => (
-                        <tr
-                          key={agent.id}
-                          onClick={() => openModal(agent)}
-                          style={{ cursor: "pointer", borderBottom: "1px solid #eee" }}
-                        >
-                          <td style={{ padding: "12px" }}>{agent.full_name || "-"}</td>
-                          <td style={{ padding: "12px" }}>{agent.phone_number || "-"}</td>
-                          <td style={{ padding: "12px" }}>{agent.email || "-"}</td>
-                          <td style={{ padding: "12px" }}>{agent.state || "-"}</td>
-                        </tr>
-                      ))
-                    )}
+                    {groupedRows
+                      ? nestGroups(groupedRows, collapsedGroups.has).map(({ key: label, label: groupTitle, level: groupLevel, count: groupCount, open: groupOpen, items: items }) => (
+                          <Fragment key={label}>
+                            <tr>
+                              <td colSpan={4} onClick={() => toggleGroupCollapsed(label)} style={{ padding: "10px 12px", fontWeight: 700, fontSize: "13px", color: "#334155", background: "#f1f5f9", cursor: "pointer", userSelect: "none" }}>
+                                {groupLevel > 0 && <span style={{ display: "inline-block", width: groupLevel * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", marginRight: "8px", transform: !groupOpen ? "rotate(-90deg)" : "none" }}>▾</span>{groupTitle} <span style={{ fontWeight: 500, color: "#64748b" }}>({groupCount})</span>
+                              </td>
+                            </tr>
+                            {!!items && (items || []).map(renderAgentRow)}
+                          </Fragment>
+                        ))
+                      : currentRows.map(renderAgentRow)}
                   </tbody>
                 </table>
               </div>
+              )}
 
               {/* Pagination */}
               <div style={{
@@ -418,8 +526,8 @@ export default function PartnerAgentListPage() {
                     onClick={() => setCurrentPage(p => p - 1)}
                     style={{
                       padding: "8px 14px",
-                      background: "#1976d2",
-                      color: "#fff",
+                      background: "#c2d45e",
+                      color: "#243014",
                       border: "none",
                       borderRadius: "4px",
                       opacity: currentPage === 1 ? 0.5 : 1,
@@ -433,8 +541,8 @@ export default function PartnerAgentListPage() {
                     onClick={() => setCurrentPage(p => p + 1)}
                     style={{
                       padding: "8px 14px",
-                      background: "#1976d2",
-                      color: "#fff",
+                      background: "#c2d45e",
+                      color: "#243014",
                       border: "none",
                       borderRadius: "4px",
                       opacity: (currentPage === totalPages || rowsPerPage === Infinity) ? 0.5 : 1,
@@ -447,8 +555,6 @@ export default function PartnerAgentListPage() {
             </>
           )}
         </div>
-
-        <FilterSidebar filterData={filterData} filterKeys={filterKeys} />
       </div>
 
       {/* MODAL */}
@@ -514,8 +620,8 @@ export default function PartnerAgentListPage() {
                 style={{
                   padding: "24px",
                   borderBottom: "1px solid #eee",
-                  backgroundColor: "#1976d2",
-                  color: "#fff",
+                  backgroundColor: "#c2d45e",
+                  color: "#243014",
                   display: "flex",
                   alignItems: "center",
                   flexShrink: 0,
@@ -529,12 +635,15 @@ export default function PartnerAgentListPage() {
                     Phone: {selectedAgent.phone_number || "-"} | Email: {selectedAgent.email || "-"}
                   </p>
                 </div>
-                <button
-                  onClick={closeModal}
-                  style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
-                >
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
+                  <RecordPager index={navIndex} total={navList.length} onPrev={showPrevAgent} onNext={showNextAgent} />
+                  <button
+                    onClick={closeModal}
+                    style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
 
               {/* Tabs */}
@@ -548,8 +657,8 @@ export default function PartnerAgentListPage() {
                       border: "none",
                       background: "none",
                       fontWeight: activeTab === tab ? "600" : "400",
-                      color: activeTab === tab ? "#1976d2" : "#666",
-                      borderBottom: activeTab === tab ? "3px solid #1976d2" : "none",
+                      color: activeTab === tab ? "#c2d45e" : "#666",
+                      borderBottom: activeTab === tab ? "3px solid #c2d45e" : "none",
                       cursor: "pointer",
                     }}
                   >
@@ -571,7 +680,7 @@ export default function PartnerAgentListPage() {
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>District</td><td>{selectedAgent.district || "-"}</td></tr>
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>State</td><td>{selectedAgent.state || "-"}</td></tr>
                       <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Rating</td><td>{selectedAgent.rating || "-"}</td></tr>
-                      <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Registration Date</td><td>{selectedAgent.registration_date || "-"}</td></tr>
+                      <tr><td style={{ padding: "10px 0", fontWeight: "600" }}>Registration Date</td><td>{formatDateText(selectedAgent.registration_date)}</td></tr>
                     </tbody>
                   </table>
                 )}
@@ -590,8 +699,8 @@ export default function PartnerAgentListPage() {
                           disabled={notesLoading}
                           style={{
                             padding: "10px 20px",
-                            backgroundColor: "#2563eb",
-                            color: "white",
+                            backgroundColor: "#c2d45e",
+                            color: "#243014",
                             border: "none",
                             borderRadius: "6px",
                             fontWeight: "500",
@@ -624,8 +733,8 @@ export default function PartnerAgentListPage() {
                                   <label style={{ fontSize: "13px", color: "#6b7280" }}>Agent Name</label>
                                   <input type="text" value={note.contactPerson} readOnly style={{
                                     width: "100%", padding: "10px", borderRadius: "6px",
-                                    border: "1px solid #3b82f6", backgroundColor: "#eff6ff",
-                                    fontWeight: "500", color: "#1976d2",
+                                    border: "1px solid #c2d45e", backgroundColor: "#f1f6d6",
+                                    fontWeight: "500", color: "#5f6f14",
                                   }} />
                                 </div>
                                 <div style={{ flex: 2 }}>
@@ -698,7 +807,7 @@ export default function PartnerAgentListPage() {
                         <div style={{ overflowX: "auto", borderRadius: "8px", boxShadow: "0 4px 6px -1px rgba(0,0,0,0.1)" }}>
                           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "14px" }}>
                             <thead>
-                              <tr style={{ backgroundColor: "#2563eb", color: "white" }}>
+                              <tr style={{ backgroundColor: "#c2d45e", color: "#243014" }}>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Date</th>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Agent Name</th>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Notes</th>
@@ -731,8 +840,8 @@ export default function PartnerAgentListPage() {
                   onClick={closeModal}
                   style={{
                     padding: "10px 24px",
-                    background: "#1976d2",
-                    color: "#fff",
+                    background: "#c2d45e",
+                    color: "#243014",
                     border: "none",
                     borderRadius: "6px",
                     fontSize: "16px",
@@ -746,6 +855,48 @@ export default function PartnerAgentListPage() {
           </div>
         </>
       )}
+    </div>
+  );
+}
+
+function AgentCard({ agent, onClick }) {
+  return (
+    <div
+      onClick={onClick}
+      style={{
+        background: "#fff",
+        border: "1px solid #e2e8f0",
+        borderRadius: "12px",
+        padding: "16px",
+        boxShadow: "0 2px 10px rgba(0,0,0,0.05)",
+        display: "flex",
+        flexDirection: "column",
+        gap: "6px",
+        cursor: "pointer",
+      }}
+    >
+      <div style={{ fontWeight: 700, fontSize: "15px", color: "#1f2937" }}>{agent.full_name || "-"}</div>
+      <div style={{ fontSize: "13px", color: "#4b5563" }}>{agent.phone_number || "-"}</div>
+      <div style={{ fontSize: "13px", color: "#4b5563", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={agent.email}>
+        {agent.email || "-"}
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "4px" }}>
+        {agent.city && (
+          <span style={{ padding: "3px 10px", borderRadius: "20px", background: "#f1f6d6", color: "#5f6f14", fontSize: "11.5px", fontWeight: 600 }}>
+            {agent.city}
+          </span>
+        )}
+        {agent.state && (
+          <span style={{ padding: "3px 10px", borderRadius: "20px", background: "#f1f5f9", color: "#334155", fontSize: "11.5px", fontWeight: 600 }}>
+            {agent.state}
+          </span>
+        )}
+        {agent.rating && (
+          <span style={{ padding: "3px 10px", borderRadius: "20px", background: "#fef3c7", color: "#92400e", fontSize: "11.5px", fontWeight: 600 }}>
+            {agent.rating}
+          </span>
+        )}
+      </div>
     </div>
   );
 }

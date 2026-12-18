@@ -1,5 +1,5 @@
 // src/pages/ProjectsPage.jsx
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useCallback, Fragment } from "react";
 import {
   collection,
   db,
@@ -10,21 +10,91 @@ import {
   serverTimestamp,
   Timestamp,
 } from "../firestoreClient";
-import FilterSidebar from "../components/FilterSidebar";
-import * as XLSX from "xlsx";
-import SkeletonLoader from "../components/SkeletonLoader";
+import TableLoadingSpinner from "../components/TableLoadingSpinner";
+import OdooSearchBar from "../components/OdooSearchBar";
+import OdooViewToolbar from "../components/OdooViewToolbar";
+import FilterAccordionList from "../components/FilterAccordionList";
+import FavoritesMenu from "../components/FavoritesMenu";
+import { loadProjectUsersMaster, loadProjectApplicationRows } from "../utils/applicationCache";
+import { formatDateDDMMMYYYY } from "../utils/dateFormat";
+import SelectionActionMenu from "../components/SelectionActionMenu";
+import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
+import SortArrow from "../components/SortArrow";
+import RecordPager from "../components/RecordPager";
+import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
+import useCollapsedGroups from '../hooks/useCollapsedGroups';
+
+const PROJECTS_GROUP_BY_OPTIONS = [
+  { key: "city", label: "City" },
+  { key: "projects", label: "Project" },
+];
+
+const PROJECTS_FAVORITES_KEY = "projectsPageFavorites";
+
+// Column sort accessors — each returns what the matching table cell shows.
+const PROJECTS_SORT_ACCESSORS = {
+  full_name: (a) => (a.full_name || "").trim(),
+  phone_number: (a) => String(a.phone_number ?? "").trim(),
+  city: (a) => (a.city || "").trim(),
+  projects: (a) => (a.projects || "").trim(),
+};
+
+const kanbanChipStyle ={ padding: "2px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569", fontSize: "10.5px", fontWeight: 600 };
+
+function ApplicationCard({ app, onClick }) {
+  return (
+    <div
+      onClick={onClick}
+      style={{
+        background: "#fff",
+        border: "1px solid #e2e8f0",
+        borderRadius: "10px",
+        padding: "12px 14px",
+        cursor: "pointer",
+        display: "flex",
+        flexDirection: "column",
+        gap: "6px",
+        boxShadow: "0 1px 2px rgba(0,0,0,0.04)",
+        overflow: "hidden",
+      }}
+    >
+      <div style={{ fontWeight: 700, fontSize: "14px", color: "#0f172a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {app.full_name || "-"}
+      </div>
+      <div style={{ fontSize: "12px", color: "#64748b" }}>{app.phone_number || "-"}</div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+        {app.city && <span style={kanbanChipStyle}>{app.city}</span>}
+        {app.projects && <span style={kanbanChipStyle}>{app.projects}</span>}
+      </div>
+    </div>
+  );
+}
 
 export default function ProjectsPage() {
   const [applications, setApplications] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [filters, setFilters] = useState({});
+  const [filters, setFilters] = useState({ city: [], projects: [] });
   const [searchTerm, setSearchTerm] = useState("");
+  const [groupBy, setGroupBy] = useState(null);
+  const [viewMode, setViewMode] = useState("list");
   const [currentPage, setCurrentPage] = useState(1);
   const [rowsPerPage, setRowsPerPage] = useState(100);
-  const [isFiltersOpen, setIsFiltersOpen] = useState(false);
-  const [openDropdown, setOpenDropdown] = useState(null);
-  const [filterSearchTerms, setFilterSearchTerms] = useState({});
-  const filtersRef = useRef(null);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  // Default order: Full Name A→Z (same as before column sorting existed).
+  const { sort, toggleSort: toggleSortRaw } = useTableSort({ key: "full_name", dir: "asc" });
+  const toggleSort = (key) => {
+    toggleSortRaw(key);
+    setCurrentPage(1);
+  };
+  const [favorites, setFavorites] = useState(() => {
+    try {
+      const raw = localStorage.getItem(PROJECTS_FAVORITES_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Modal states
   const [selectedApp, setSelectedApp] = useState(null);
@@ -34,44 +104,28 @@ export default function ProjectsPage() {
   const [notesLoading, setNotesLoading] = useState(false);
   const [toast, setToast] = useState({ show: false, message: "", type: "success" });
 
-  // Format Date Helper
-  const formatDateDDMMMYYYY = (dateInput) => {
-    if (!dateInput) return "-";
-    let date;
-    if (typeof dateInput === "string" && dateInput.includes("-")) {
-      date = new Date(dateInput + "T00:00:00");
-    } else if (dateInput.toDate) {
-      date = dateInput.toDate();
-    } else if (dateInput instanceof Date) {
-      date = dateInput;
-    } else {
-      return "-";
-    }
-    if (isNaN(date.getTime())) return "-";
-    return date.toLocaleDateString("en-GB", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    });
-  };
 
   const showToast = (message, type = "success") => {
     setToast({ show: true, message, type });
     setTimeout(() => setToast({ show: false, message: "", type: "success" }), 4000);
   };
 
-  // Fetch Applications
+  // Fetch Applications — legacy projectusersmaster entries plus applicants who
+  // applied through the member app to a projectsmaster posting (projects run by
+  // TCS are excluded here; they're surfaced under the TCS/Temp Staffing page instead).
   useEffect(() => {
     const fetchApplications = async () => {
       try {
         setLoading(true);
-        const q = query(collection(db, "projectusersmaster"), orderBy("created_time", "desc"));
-        const querySnapshot = await getDocs(q);
-        const data = querySnapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data()
-        }));
-        setApplications(data);
+        // Both sources are cached (utils/applicationCache.js) and shared with the TCS page.
+        const [data, newFlow] = await Promise.all([
+          loadProjectUsersMaster(),
+          loadProjectApplicationRows().catch((error) => {
+            console.error("Error fetching projectsmaster applications:", error);
+            return { projectRows: [] };
+          }),
+        ]);
+        setApplications([...data, ...newFlow.projectRows]);
       } catch (error) {
         console.error("Error fetching applications:", error);
         showToast("Failed to load applications.", "error");
@@ -99,36 +153,46 @@ export default function ProjectsPage() {
     });
 
     return {
-      cityOptions: ["All", ...Array.from(cities).sort()],
-      projectOptions: ["All", ...Array.from(projects).sort()],
+      cityOptions: Array.from(cities).sort(),
+      projectOptions: Array.from(projects).sort(),
     };
   }, [applications]);
 
   const options = { city: cityOptions, projects: projectOptions };
   const filterKeys = ["city", "projects"];
+  const filterLabels = { city: "City", projects: "Project" };
 
-  const handleFilterChange = (key, value) => {
-    setFilters(prev => ({
-      ...prev,
-      [key]: value === "All" ? undefined : value
-    }));
+  const persistFavorites = (next) => {
+    setFavorites(next);
+    try {
+      localStorage.setItem(PROJECTS_FAVORITES_KEY, JSON.stringify(next));
+    } catch (error) {
+      console.error("Error saving favorites:", error);
+    }
+  };
+  const saveCurrentAsFavorite = (name) => {
+    persistFavorites([...favorites, { id: Date.now().toString(36), name, searchTerm, filters, groupBy }]);
+  };
+  const applyFavorite = (fav) => {
+    setSearchTerm(fav.searchTerm || "");
+    setFilters({ city: [], projects: [], ...(fav.filters || {}) });
+    setGroupBy(fav.groupBy || null);
     setCurrentPage(1);
   };
+  const deleteFavorite = (id) => persistFavorites(favorites.filter((f) => f.id !== id));
 
   const clearFilters = () => {
-    setFilters({});
+    setFilters({ city: [], projects: [] });
     setSearchTerm("");
     setCurrentPage(1);
   };
 
-  // Filtering Logic - Handle both single values and arrays
-  const matchesProjectFilter = (appProjects, filterValue) => {
-    if (!filterValue) return true;
+  // Filtering Logic - a project application can list several projects
+  // (comma-separated), so match if it has ANY of the selected values.
+  const matchesProjectFilter = (appProjects, filterValues) => {
+    if (!filterValues || filterValues.length === 0) return true;
     if (!appProjects) return false;
-    
     const appProjectsList = appProjects.split(",").map(p => p.trim());
-    const filterValues = Array.isArray(filterValue) ? filterValue : [filterValue];
-    
     return filterValues.some(fv => appProjectsList.includes(fv));
   };
 
@@ -137,14 +201,8 @@ export default function ProjectsPage() {
   // typed into the detail modal's notes field — causing visible input lag.
   const filteredApplications = useMemo(() => {
   let filteredApplications = applications.filter(app => {
-    // Handle city filter (can be single value or array)
-    if (filters.city) {
-      const cityValues = Array.isArray(filters.city) ? filters.city : [filters.city];
-      if (!cityValues.includes(app.city)) return false;
-    }
-
-    // Handle projects filter (can be single value or array)
-    if (filters.projects && !matchesProjectFilter(app.projects, filters.projects)) return false;
+    if (filters.city?.length && !filters.city.includes(app.city)) return false;
+    if (filters.projects?.length && !matchesProjectFilter(app.projects, filters.projects)) return false;
 
     if (searchTerm.trim()) {
       const term = searchTerm.toLowerCase().trim();
@@ -160,13 +218,9 @@ export default function ProjectsPage() {
     return true;
   });
 
-  // Sort by name
-  filteredApplications.sort((a, b) =>
-    (a.full_name || "").trim().toLowerCase().localeCompare((b.full_name || "").trim().toLowerCase())
-  );
-
-  return filteredApplications;
-  }, [applications, filters, searchTerm]);
+  // Sort by the selected column (default: Full Name ascending)
+  return sortRows(filteredApplications, sort, PROJECTS_SORT_ACCESSORS);
+  }, [applications, filters, searchTerm, sort]);
 
   // Pagination
   const totalItems = filteredApplications.length;
@@ -175,6 +229,71 @@ export default function ProjectsPage() {
     ? filteredApplications
     : filteredApplications.slice((currentPage - 1) * rowsPerPage, currentPage * rowsPerPage);
 
+  // Grouping is applied within the current page's rows (not virtualized).
+  const getGroupLabels = (app, key) => {
+    if (key === "city") {
+      const v = app.city;
+      return [v && String(v).trim() ? String(v).trim() : "Unspecified"];
+    }
+    const raw = app.projects;
+    if (!raw) return ["Unspecified"];
+    const parts = String(raw).split(",").map((s) => s.trim()).filter(Boolean);
+    return parts.length ? parts : ["Unspecified"];
+  };
+
+  const groupedRows = useMemo(() => {
+    if (!groupBy) return null;
+    const groups = new Map();
+    for (const app of currentRows) {
+      for (const label of multiGroupLabels(app, groupBy, getGroupLabels)) {
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(app);
+      }
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [groupBy, currentRows]);
+
+  const { collapsedGroups, toggleGroupCollapsed } = useCollapsedGroups(groupBy);
+
+  const filterChips = [];
+  Object.entries(filters).forEach(([key, values]) => {
+    (values || []).forEach((v) => {
+      filterChips.push({
+        key: `${key}:${v}`,
+        label: v,
+        onRemove: () => setFilters((prev) => ({ ...prev, [key]: prev[key].filter((x) => x !== v) })),
+      });
+    });
+  });
+  if (groupBy) {
+    filterChips.push({ key: "groupby", label: `Group: ${groupByLabel(PROJECTS_GROUP_BY_OPTIONS, groupBy)}`, onRemove: () => setGroupBy(null) });
+  }
+
+  const advancedFiltersPanel = (
+    <>
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "10px" }}>
+        <button
+          onClick={clearFilters}
+          style={{ padding: "6px 14px", background: "#c2d45e", color: "#243014", border: "none", borderRadius: "8px", fontSize: "12px", cursor: "pointer", fontWeight: "700" }}
+        >
+          Clear All
+        </button>
+      </div>
+      <FilterAccordionList
+        sections={filterKeys.map((key) => ({
+          key,
+          label: filterLabels[key],
+          options: options[key] || [],
+          selected: filters[key] || [],
+          onChange: (next) => {
+            setFilters((prev) => ({ ...prev, [key]: next }));
+            setCurrentPage(1);
+          },
+        }))}
+      />
+    </>
+  );
+
   // Load Interaction Notes
   useEffect(() => {
     if (!selectedApp || activeTab !== "interaction") return;
@@ -182,7 +301,12 @@ export default function ProjectsPage() {
     const loadNotes = async () => {
       setNotesLoading(true);
       try {
-        const interactionsRef = collection(db, "projectusersmaster", selectedApp.id, "interactions");
+        // Applicants pulled in from projectsmaster are real members, so their
+        // notes live under users/{uid}/interactions — the same place
+        // MemberDetailModal reads/writes — instead of projectusersmaster.
+        const interactionsRef = selectedApp._newFlow
+          ? collection(db, "users", selectedApp._uid, "interactions")
+          : collection(db, "projectusersmaster", selectedApp.id, "interactions");
         const q = query(interactionsRef, orderBy("createdAt", "desc"));
         const snapshot = await getDocs(q);
 
@@ -191,7 +315,7 @@ export default function ProjectsPage() {
           return {
             id: doc.id,
             date: data.createdAt
-              ? data.createdAt.toDate().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+              ? formatDateDDMMMYYYY(data.createdAt)
               : "Unknown",
             contactPerson: data.contactPerson || selectedApp.full_name,
             notes: data.notes || "-",
@@ -212,14 +336,41 @@ export default function ProjectsPage() {
   }, [selectedApp, activeTab]);
 
   // Modal Handlers
-  const openModal = (app) => {
+  const openModal = useCallback((app) => {
     setSelectedApp(app);
     setActiveTab("personal");
     setNewNotesList([]);
     setSavedNotes([]);
-  };
+  }, []);
 
   const closeModal = () => setSelectedApp(null);
+
+  // "‹ 1 of N ›" in the detail popup steps through the records in the order shown
+  // on screen: every filtered+sorted record across all pages, or — with Group By —
+  // the rows of this page's expanded groups, top to bottom (each record once).
+  const navList = useMemo(() => {
+    if (!groupedRows) return filteredApplications;
+    const seen = new Set();
+    const list = [];
+    for (const { items } of nestGroups(groupedRows, collapsedGroups.has)) {
+      for (const app of items || []) {
+        if (seen.has(app.id)) continue;
+        seen.add(app.id);
+        list.push(app);
+      }
+    }
+    return list;
+  }, [groupedRows, collapsedGroups, filteredApplications]);
+  const navIndex = useMemo(
+    () => (selectedApp ? navList.findIndex((app) => app.id === selectedApp.id) : -1),
+    [navList, selectedApp]
+  );
+  const showPrevApp = useCallback(() => {
+    if (navIndex > 0) openModal(navList[navIndex - 1]);
+  }, [navIndex, navList, openModal]);
+  const showNextApp = useCallback(() => {
+    if (navIndex >= 0 && navIndex < navList.length - 1) openModal(navList[navIndex + 1]);
+  }, [navIndex, navList, openModal]);
 
   const addNewNote = () => {
     setNewNotesList(prev => [...prev, {
@@ -248,7 +399,9 @@ export default function ProjectsPage() {
 
     setNotesLoading(true);
     try {
-      const ref = collection(db, "projectusersmaster", selectedApp.id, "interactions");
+      const ref = selectedApp._newFlow
+        ? collection(db, "users", selectedApp._uid, "interactions")
+        : collection(db, "projectusersmaster", selectedApp.id, "interactions");
       await Promise.all(
         validNotes.map(note =>
           addDoc(ref, {
@@ -274,7 +427,7 @@ export default function ProjectsPage() {
         return {
           id: doc.id,
           date: d.createdAt
-            ? d.createdAt.toDate().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+            ? formatDateDDMMMYYYY(d.createdAt)
             : "Unknown",
           contactPerson: d.contactPerson || selectedApp.full_name,
           notes: d.notes || "-",
@@ -291,21 +444,12 @@ export default function ProjectsPage() {
     }
   };
 
-  // Close dropdown on click-outside
-  useEffect(() => {
-    const handleClickOutside = (event) => {
-      if (filtersRef.current && !filtersRef.current.contains(event.target) && openDropdown) {
-        setOpenDropdown(null);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [openDropdown]);
-
   // Export function
-  const handleExportXLSX = () => {
+  // Action → Export: only the ticked rows.
+  const handleExportSelected = async () => {
     try {
-      const dataToExport = filteredApplications.map((app) => ({
+      const rows = filteredApplications.filter((a) => selectedIds.has(a.id));
+      const dataToExport = rows.map((app) => ({
         Name: app.name || "-",
         Phone: app.phone || "-",
         City: app.city || "-",
@@ -314,6 +458,7 @@ export default function ProjectsPage() {
         "Date Applied": formatDateDDMMMYYYY(app.created_time) || "-",
       }));
 
+      const XLSX = await import("xlsx");
       const ws = XLSX.utils.json_to_sheet(dataToExport);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "Projects");
@@ -325,251 +470,293 @@ export default function ProjectsPage() {
     }
   };
 
-  const filterData = { filters, handleFilterChange, clearFilters, options };
+  const rangeStart = totalItems === 0 ? 0 : (rowsPerPage === Infinity ? 1 : (currentPage - 1) * rowsPerPage + 1);
+  const rangeEnd = rowsPerPage === Infinity ? totalItems : Math.min(currentPage * rowsPerPage, totalItems);
+  const prevDisabled = currentPage === 1;
+  const nextDisabled = currentPage === totalPages || rowsPerPage === Infinity || totalItems === 0;
+  const allRowsSelected = currentRows.length > 0 && currentRows.every((a) => selectedIds.has(a.id));
+  const someRowsSelected = !allRowsSelected && currentRows.some((a) => selectedIds.has(a.id));
+  const toggleSelectAll = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allRowsSelected) currentRows.forEach((a) => next.delete(a.id));
+      else currentRows.forEach((a) => next.add(a.id));
+      return next;
+    });
+  };
+  const toggleSelectOne = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
-  if (loading) {
-    return <SkeletonLoader rows={8} fullPage label="Loading applications…" />;
-  }
+  const emptyMessage = searchTerm || Object.values(filters).some((v) => v.length)
+    ? "No applications found matching your criteria"
+    : "No project applications registered yet";
+
+  const renderRow = (app) => (
+    <tr key={app.id} className="pj-row" onClick={() => openModal(app)}>
+      <td className="pj-td" style={{ width: 36 }} onClick={(e) => e.stopPropagation()}>
+        <input
+          type="checkbox"
+          className="pj-cb"
+          aria-label={`Select ${app.full_name || "application"}`}
+          checked={selectedIds.has(app.id)}
+          onChange={() => toggleSelectOne(app.id)}
+        />
+      </td>
+      <td className="pj-td">{app.full_name || "-"}</td>
+      <td className="pj-td pj-num">{app.phone_number || "-"}</td>
+      <td className="pj-td">{app.city || "-"}</td>
+      <td className="pj-td">{app.projects || "-"}</td>
+    </tr>
+  );
+
 
   return (
-    <div className="member-list-page">
-      {/* Header Card with Search, Total Badge, Filters, Export */}
-      <div style={{ backgroundColor: "#fff", borderRadius: "12px", padding: "20px", marginBottom: "20px", boxShadow: "0 4px 6px rgba(0,0,0,0.06)" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "16px", marginBottom: isFiltersOpen ? "16px" : "0" }}>
-          {/* Search Input */}
-          <div style={{ position: "relative", flex: 1, maxWidth: "350px" }}>
-            <svg style={{ position: "absolute", left: "12px", top: "50%", transform: "translateY(-50%)", color: "#9ca3af", width: "16px", height: "16px" }} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.35-4.35"></path></svg>
-            <input
-              type="text"
-              placeholder="Search by name, phone, city, project..."
-              value={searchTerm}
-              onChange={(e) => {
-                setSearchTerm(e.target.value);
-                setCurrentPage(1);
-              }}
-              style={{
-                padding: "12px 14px 12px 40px",
-                width: "159%",
-                borderRadius: "8px",
-                border: "1px solid #d1d5db",
-                fontSize: "14px",
-                backgroundColor: "white",
-                color: "black",
-              }}
-              autoFocus
+    <div className="member-list-page pj-page page-fill">
+      <style>{`
+        .pj-page { padding: 0 !important; background: #f4f6f9; color: #212529; min-height: calc(100vh - 64px); font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+        .pj-header { background: #fff; padding: 32px 32px 16px; border-bottom: 1px solid #dde1e7; display: flex; flex-direction: column; gap: 16px; }
+        .pj-header > * { min-height: 34px; }
+        .pj-row-flex { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+        .pj-title-row { justify-content: space-between; }
+        .pj-title { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+        .pj-title h1 { margin: 0; font-size: 28px; font-weight: 600; color: #111827; letter-spacing: -0.01em; }
+        .pj-title span { font-size: 14px; color: #64748b; font-weight: 400; }
+        .pj-outline-btn { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 11px; border: 1px solid #dde1e7; background: #fff; border-radius: 6px; font: inherit; font-size: 13px; color: #334155; cursor: pointer; white-space: nowrap; }
+        .pj-outline-btn:hover { background: #f6f8fa; }
+        .pj-primary-btn { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; border: 1px solid #2f4a22; background: #2f4a22; color: #fff; border-radius: 6px; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+        .pj-primary-btn:hover { background: #3d5e2d; }
+        .pj-toolbar-group { border: 1px solid #dde1e7; border-left: none; border-radius: 6px; background: #fff; display: flex; align-items: stretch; margin-left: auto; }
+        .pj-toolbar-group > div:first-child { gap: 0 !important; }
+        .pj-toolbar-group button { border: none !important; border-left: 1px solid #dde1e7 !important; border-radius: 0 !important; height: 32px !important; }
+        .pj-toolbar-group > div:first-child > div:first-child button { border-radius: 6px 0 0 6px !important; }
+        .pj-toolbar-group > div:last-child button { border-radius: 0 6px 6px 0 !important; }
+        .pj-meta-row { justify-content: space-between; gap: 10px; }
+        .pj-meta-left, .pj-meta-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+        .pj-select { height: 30px; padding: 0 6px; border: 1px solid #dde1e7; border-radius: 6px; font: inherit; font-size: 12px; background: #fff; color: #334155; cursor: pointer; }
+        .pj-range { font-size: 13px; color: #111827; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .pj-joined { display: flex; }
+        .pj-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border: 1px solid #dde1e7; background: #fff; color: #475569; cursor: pointer; padding: 0; }
+        .pj-icon-btn + .pj-icon-btn { margin-left: -1px; }
+        .pj-icon-btn:first-child { border-radius: 6px 0 0 6px; }
+        .pj-icon-btn:last-child { border-radius: 0 6px 6px 0; }
+        .pj-icon-btn:disabled { color: #b8bec7; cursor: not-allowed; }
+        .pj-icon-btn.is-active { background: #f1f6d6; color: #5f6f14; }
+        .pj-table-wrap { background: #fff; }
+        .pj-table-scroll { overflow: auto; max-height: 70vh; min-height: 300px; }
+        .pj-table { width: 100%; min-width: 820px; border-collapse: collapse; }
+        .pj-th { padding: 11px 12px; text-align: left; font-weight: 600; font-size: 14px; color: #212529; border-bottom: 2px solid #dee2e6; white-space: nowrap; background: #f4f5f0; position: sticky; top: 0; z-index: 2; }
+        .pj-td { padding: 9px 12px; border-top: 1px solid #e9ecef; font-size: 14px; color: #3c4047; vertical-align: middle; }
+        .pj-num { text-align: left; font-variant-numeric: tabular-nums; }
+        .pj-row { cursor: pointer; }
+        .pj-row:nth-child(odd) { background: #f7f8fb; }
+        .pj-row:hover { background: #eef4fb; }
+        .pj-cb { width: 16px; height: 16px; margin: 0; accent-color: #c2d45e; cursor: pointer; vertical-align: middle; }
+        .pj-group-row td { padding: 8px 12px; font-weight: 600; font-size: 14px; cursor: pointer; background: #f4f5f0; border-top: 1px solid #dee2e6; }
+        .pj-pill { display: inline-block; margin-left: 8px; padding: 1px 9px; border-radius: 999px; background: #e3f1e3; color: #1f5c26; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+        .pj-empty { text-align: center; padding: 60px 20px; color: #6b7280; font-size: 15px; }
+        @media (max-width: 767px) { .pj-header { padding: 20px 16px 12px; } }
+        /* Match the Members Master List: outline buttons, blue table header, 49px rows. */
+        .pj-page { background: #fff; }
+        .pj-header { min-height: 0; border-bottom: none; }
+        .pj-header > * { min-height: 0; }
+        .pj-primary-btn { gap: 7px; padding: 0 11px; border: 1px solid #dde1e7; background: #fff; color: #334155; font-size: 13px; font-weight: 400; }
+        .pj-primary-btn:hover { background: #fff; }
+        .pj-meta-right { gap: 6px; flex-wrap: nowrap; }
+        .pj-range { margin: 0 2px; white-space: nowrap; }
+        .pj-icon-btn { border-radius: 6px !important; margin-left: 0 !important; }
+        .pj-icon-btn:disabled { background: #f8fafc; color: #cbd5e1; }
+        .pj-meta-right > div { gap: 6px; }
+        .pj-meta-right > div:has(.is-active) { gap: 0; background: #dde1e7; border: 1px solid #dde1e7; border-radius: 6px; overflow: hidden; margin-left: 2px; }
+        .pj-meta-right > div:has(.is-active) .pj-icon-btn { width: 36px; height: 34px; border: none; border-radius: 0 !important; color: #64748b; }
+        .pj-icon-btn.is-active { background: #f1f6d6; color: #5f6f14; }
+        .pj-table-scroll { border-top: 1px solid #dde1e7; }
+        .pj-th { height: 45px; padding: 0 10px; font-size: 13px; color: #243014; background: #c2d45e; border-bottom: none; }
+        .pj-td { height: 49px; padding: 0 10px; border-top: none; border-bottom: 1px solid #dde1e7; font-size: 13px; color: #64748b; }
+        .pj-td:nth-child(2) { font-weight: 500; color: #111827; }
+        .pj-row { background: #fff; }
+        .pj-row:nth-child(odd) { background: #f8fafc; }
+        .pj-row:hover { background: inherit; }
+        .pj-cb { width: 13px; height: 13px; }
+        .pj-th .pj-cb { width: 14px; height: 14px; accent-color: #ffffff; }
+        .pj-group-row td { height: 40px; padding: 0 12px; font-size: 13px; color: #334155; background: #f1f5f9; border-top: none; border-bottom: 1px solid #dde1e7; }
+        .pj-pill { background: #f1f6d6; color: #4a5a12; }
+      `}</style>
+
+      <div className="pj-header page-header-band">
+        {/* Row 1: title + count, Reset Filters */}
+        <div className="pj-row-flex pj-title-row">
+          <div className="pj-title">
+            <h1>Projects Applications</h1>
+            <span>{totalItems.toLocaleString()} Applications</span>
+          </div>
+          <button type="button" className="pj-outline-btn" onClick={clearFilters}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
+            Reset Filters
+          </button>
+        </div>
+
+        {/* Row 2: search, Filters / Group By / Favorites */}
+        <div className="pj-row-flex" style={{ gap: 8 }}>
+          <OdooSearchBar
+            variant="boxed"
+            value={searchTerm}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setCurrentPage(1);
+            }}
+            placeholder="Search by name, phone, city, project..."
+            chips={filterChips}
+          />
+          <div className="pj-toolbar-group">
+            <OdooViewToolbar
+              variant="boxed"
+              quickFilters={[]}
+              advancedContent={advancedFiltersPanel}
+              groupByOptions={PROJECTS_GROUP_BY_OPTIONS}
+              groupBy={groupBy}
+              onGroupByChange={setGroupBy}
+              showViewToggle={false}
+            />
+            <FavoritesMenu
+              favorites={favorites}
+              onApply={applyFavorite}
+              onDelete={deleteFavorite}
+              onSave={saveCurrentAsFavorite}
             />
           </div>
-
-          {/* Total Applications Badge */}
-          <span style={{ backgroundColor: "#dcfce7", color: "#166534", padding: "6px 14px", borderRadius: "20px", fontSize: "13px", fontWeight: "600", whiteSpace: "nowrap",marginLeft: "auto"}}>
-            Total Applications:- <strong>{loading ? "—" : totalItems}</strong>
-          </span>
-
-          {/* Filters Button */}
-          <button
-            onClick={() => setIsFiltersOpen(!isFiltersOpen)}
-            style={{
-              padding: "10px 20px",
-              backgroundColor: "white",
-              border: "1px solid #10b981",
-              color: "#10b981",
-              borderRadius: "8px",
-              cursor: "pointer",
-              fontWeight: "600",
-              fontSize: "14px",
-            }}
-          >
-            🔽 Filters
-          </button>
-
-          {/* Export Button */}
-          <button
-            onClick={handleExportXLSX}
-            style={{
-              padding: "10px 20px",
-              backgroundColor: "white",
-              border: "1px solid #1f2937",
-              color: "#1f2937",
-              borderRadius: "8px",
-              cursor: "pointer",
-              fontWeight: "600",
-              fontSize: "14px",
-            }}
-          >
-            ⬇️ Export
-          </button>
         </div>
 
-        {/* Inline Filters */}
-        {isFiltersOpen && (
-          <div ref={filtersRef} style={{ borderTop: "1px solid #e5e7eb", paddingTop: "16px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-              <strong style={{ fontSize: "14px", color: "#1f2937" }}>Filters</strong>
-              <button onClick={() => { setFilters({}); setOpenDropdown(null); }} style={{ padding: "6px 12px", backgroundColor: "#ef4444", color: "white", border: "none", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>Clear All</button>
+        {/* Row 3: primary action left; page size, range, pager, view toggle right */}
+        <div className="pj-row-flex pj-meta-row">
+          <SelectionActionMenu count={selectedIds.size} onExport={handleExportSelected} onClear={() => setSelectedIds(new Set())} />
+          <div className="pj-meta-left">
+            {groupBy && (
+              <span style={{ fontSize: 13, color: "#5f6670" }}>Grouped by {groupByLabel(PROJECTS_GROUP_BY_OPTIONS, groupBy)}</span>
+            )}
+          </div>
+          <div className="pj-meta-right">
+            <select
+              className="pj-select"
+              aria-label="Records per page"
+              value={rowsPerPage === Infinity ? "all" : rowsPerPage}
+              onChange={(e) => {
+                const val = e.target.value === "all" ? Infinity : Number(e.target.value);
+                setRowsPerPage(val);
+                setCurrentPage(1);
+              }}
+            >
+              <option value="all">All</option>
+              <option value={100}>100</option>
+              <option value={500}>500</option>
+              <option value={1000}>1000</option>
+              <option value={5000}>5000</option>
+            </select>
+            <span className="pj-range">{rangeStart.toLocaleString()}–{rangeEnd.toLocaleString()} / {totalItems.toLocaleString()}</span>
+            <div className="pj-joined">
+              <button type="button" className="pj-icon-btn" aria-label="Previous page" disabled={prevDisabled} onClick={() => setCurrentPage((p) => p - 1)}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+              </button>
+              <button type="button" className="pj-icon-btn" aria-label="Next page" disabled={nextDisabled} onClick={() => setCurrentPage((p) => p + 1)}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+              </button>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "12px" }}>
-              {["city", "projects"].map(filterKey => {
-                const selectedValues = Array.isArray(filters[filterKey]) ? filters[filterKey] : (filters[filterKey] && filters[filterKey] !== "All" ? [filters[filterKey]] : []);
-                const filterOptions = filterKey === "city" ? cityOptions : projectOptions;
-                const searchTerm = filterSearchTerms[filterKey] || "";
-                const filteredOptions = filterOptions.filter(opt => opt.toLowerCase().includes(searchTerm.toLowerCase()));
-                const isDropdownOpen = openDropdown === filterKey;
-
-                return (
-                  <div key={filterKey} style={{ marginBottom: "8px" }}>
-                    <label style={{ display: "block", marginBottom: "6px", fontWeight: "600", fontSize: "12px", textTransform: "capitalize", color: "#374151" }}>{filterKey}</label>
-                    <div style={{ position: "relative" }}>
-                      <div
-                        onClick={() => setOpenDropdown(k => (k === filterKey ? null : filterKey))}
-                        style={{
-                          padding: "10px 12px",
-                          border: "1px solid #d1d5db",
-                          borderRadius: "6px",
-                          background: "#fff",
-                          cursor: "pointer",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          fontSize: "13px",
-                        }}
-                      >
-                        <span>{selectedValues.length > 0 ? selectedValues.join(", ") : "All"}</span>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ transform: isDropdownOpen ? "rotate(180deg)" : "rotate(0)", transition: "transform 0.2s" }}><path d="M6 9l6 6 6-6" /></svg>
-                      </div>
-                      {isDropdownOpen && (
-                        <div style={{ position: "absolute", top: "100%", left: 0, right: 0, background: "#fff", border: "1px solid #d1d5db", borderRadius: "6px", marginTop: "4px", zIndex: 200, maxHeight: "240px", overflow: "hidden", display: "flex", flexDirection: "column", boxShadow: "0 4px 12px rgba(0,0,0,0.1)" }}>
-                          <input autoFocus type="text" value={searchTerm} onChange={(e) => setFilterSearchTerms({ ...filterSearchTerms, [filterKey]: e.target.value })} placeholder="Search..." style={{ padding: "8px 10px", borderBottom: "1px solid #eee", outline: "none", fontSize: "12px" }} />
-                          <div style={{ maxHeight: "180px", overflowY: "auto" }}>
-                            {filteredOptions.length === 0 ? <div style={{ padding: "8px 10px", color: "#9ca3af", fontSize: "12px" }}>No options</div> : filteredOptions.map(o => (
-                              <div key={o} onClick={() => { if (selectedValues.includes(o)) { setFilters(prev => ({ ...prev, [filterKey]: selectedValues.filter(v => v !== o).length === 0 ? undefined : selectedValues.filter(v => v !== o) })); } else { setFilters(prev => ({ ...prev, [filterKey]: [...selectedValues, o] })); } setCurrentPage(1); }} style={{ padding: "8px 10px", cursor: "pointer", background: selectedValues.includes(o) ? "#eff6ff" : "transparent", display: "flex", justifyContent: "space-between", fontSize: "12px" }}><span>{o}</span>{selectedValues.includes(o) && <span style={{ color: "#10b981", fontWeight: "700" }}>✓</span>}</div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="pj-joined">
+              <button type="button" className={`pj-icon-btn${viewMode === "list" ? " is-active" : ""}`} aria-label="List view" aria-pressed={viewMode === "list"} onClick={() => setViewMode("list")}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+              </button>
+              <button type="button" className={`pj-icon-btn${viewMode === "kanban" ? " is-active" : ""}`} aria-label="Kanban view" aria-pressed={viewMode === "kanban"} onClick={() => setViewMode("kanban")}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="4" width="4" height="16"/><rect x="10" y="4" width="4" height="10"/><rect x="16" y="4" width="4" height="13"/></svg>
+              </button>
             </div>
           </div>
-        )}
+        </div>
       </div>
 
-      <div className="content-with-sidebar">
-        <div className="table-container">
-          <>
-              <div style={{
-                height: "70vh",
-                minHeight: "400px",
-                overflowY: "auto",
-                border: "1px solid #eee",
-                borderRadius: "8px",
-                background: "#fff",
-              }}>
-                <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed" }}>
-                  <colgroup>
-                    <col style={{ width: "30%" }} />
-                    <col style={{ width: "25%" }} />
-                    <col style={{ width: "20%" }} />
-                    <col style={{ width: "25%" }} />
-                  </colgroup>
-                  <thead style={{ position: "sticky", top: 0, background: "#f9f9f9", zIndex: 10 }}>
-                    <tr>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>Full Name</th>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>Phone</th>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>City</th>
-                      <th style={{ padding: "14px 12px", textAlign: "left" }}>Project</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {currentRows.length === 0 ? (
-                      <tr>
-                        <td colSpan="4" style={{ textAlign: "center", padding: "80px", color: "#666", fontSize: "18px" }}>
-                          {searchTerm || Object.keys(filters).length > 0
-                            ? "No applications found matching your criteria"
-                            : "No project applications registered yet"}
+      <div className="pj-table-wrap page-fill-mid">
+        {loading ? (
+          <TableLoadingSpinner label="Loading applications…" />
+        ) : viewMode === "kanban" ? (
+          <div className="page-fill-scroll" style={{ background: "#fff", padding: "12px 32px" }}>
+            {currentRows.length === 0 ? (
+              <div className="pj-empty">{emptyMessage}</div>
+            ) : groupedRows ? (
+              nestGroups(groupedRows, collapsedGroups.has).map(({ key: label, label: groupTitle, level: groupLevel, count: groupCount, open: groupOpen, items: rows }) => (
+                <div key={label} style={{ marginBottom: "12px" }}>
+                  <div
+                    onClick={() => toggleGroupCollapsed(label)}
+                    style={{ display: "flex", alignItems: "center", gap: "8px", padding: "8px 12px", background: "#f4f5f0", borderRadius: "6px", cursor: "pointer", fontWeight: 600 }}
+                  >
+                    {groupLevel > 0 && <span style={{ display: "inline-block", width: groupLevel * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", transform: !groupOpen ? "rotate(-90deg)" : "none" }}>▾</span>
+                    {groupTitle} <span className="pj-pill" style={{ marginLeft: 0 }}>{groupCount}</span>
+                  </div>
+                  {!!rows && (
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px", marginTop: "10px" }}>
+                      {(rows || []).map((app) => (
+                        <ApplicationCard key={app.id} app={app} onClick={() => openModal(app)} />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))
+            ) : (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: "12px" }}>
+                {currentRows.map((app) => (
+                  <ApplicationCard key={app.id} app={app} onClick={() => openModal(app)} />
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="pj-table-scroll page-fill-scroll">
+            <table className="pj-table">
+              <thead>
+                <tr>
+                  <th className="pj-th" style={{ width: 36 }}>
+                    <input
+                      type="checkbox"
+                      className="pj-cb"
+                      aria-label="Select all applications"
+                      checked={allRowsSelected}
+                      ref={(el) => { if (el) el.indeterminate = someRowsSelected; }}
+                      onChange={toggleSelectAll}
+                    />
+                  </th>
+                  <th className="pj-th" {...sortHeaderProps("full_name", sort, toggleSort)}>Full Name<SortArrow active={sort.key === "full_name"} dir={sort.dir} /></th>
+                  <th className="pj-th pj-num" {...sortHeaderProps("phone_number", sort, toggleSort)}>Phone<SortArrow active={sort.key === "phone_number"} dir={sort.dir} /></th>
+                  <th className="pj-th" {...sortHeaderProps("city", sort, toggleSort)}>City<SortArrow active={sort.key === "city"} dir={sort.dir} /></th>
+                  <th className="pj-th" {...sortHeaderProps("projects", sort, toggleSort)}>Project<SortArrow active={sort.key === "projects"} dir={sort.dir} /></th>
+                </tr>
+              </thead>
+              <tbody>
+                {currentRows.length === 0 ? (
+                  <tr>
+                    <td colSpan="5" className="pj-empty">{emptyMessage}</td>
+                  </tr>
+                ) : groupedRows ? (
+                  nestGroups(groupedRows, collapsedGroups.has).map(({ key: label, label: groupTitle, level: groupLevel, count: groupCount, open: groupOpen, items: rows }) => (
+                    <Fragment key={label}>
+                      <tr className="pj-group-row">
+                        <td colSpan={5} onClick={() => toggleGroupCollapsed(label)}>
+                          {groupLevel > 0 && <span style={{ display: "inline-block", width: groupLevel * 20, flexShrink: 0 }} />}<span style={{ display: "inline-block", marginRight: "8px", transform: !groupOpen ? "rotate(-90deg)" : "none" }}>▾</span>
+                          {groupTitle}<span className="pj-pill">{groupCount}</span>
                         </td>
                       </tr>
-                    ) : (
-                      currentRows.map((app) => (
-                        <tr
-                          key={app.id}
-                          onClick={() => openModal(app)}
-                          style={{ cursor: "pointer", borderBottom: "1px solid #eee" }}
-                        >
-                          <td style={{ padding: "12px" }}>{app.full_name || "-"}</td>
-                          <td style={{ padding: "12px" }}>{app.phone_number || "-"}</td>
-                          <td style={{ padding: "12px" }}>{app.city || "-"}</td>
-                          <td style={{ padding: "12px" }}>{app.projects || "-"}</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Pagination */}
-              <div style={{
-                display: "flex",
-                justifyContent: "space-between",
-                padding: "20px 10px",
-                flexWrap: "wrap",
-                gap: "15px"
-              }}>
-                <div style={{ display: "flex", alignItems: "center" }}>
-                  <span style={{ marginRight: "10px" }}>Rows per page:</span>
-                  <select
-                    value={rowsPerPage === Infinity ? "all" : rowsPerPage}
-                    onChange={(e) => {
-                      const val = e.target.value === "all" ? Infinity : Number(e.target.value);
-                      setRowsPerPage(val);
-                      setCurrentPage(1);
-                    }}
-                    style={{ padding: "6px 10px", borderRadius: "4px", border: "1px solid #ccc" }}
-                  >
-                    <option value="all">All</option>
-                    <option value={100}>100</option>
-                    <option value={500}>500</option>
-                    <option value={1000}>1000</option>
-                    <option value={5000}>5000</option>
-                    
-                  </select>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: "15px" }}>
-                  <button
-                    disabled={currentPage === 1}
-                    onClick={() => setCurrentPage(p => p - 1)}
-                    style={{
-                      padding: "8px 14px",
-                      background: "#1e40af",
-                      color: "#fff",
-                      border: "none",
-                      borderRadius: "4px",
-                      opacity: currentPage === 1 ? 0.5 : 1,
-                    }}
-                  >
-                    ‹ Previous
-                  </button>
-                  <span>Page {currentPage} of {totalPages || 1}</span>
-                  <button
-                    disabled={currentPage === totalPages || rowsPerPage === Infinity}
-                    onClick={() => setCurrentPage(p => p + 1)}
-                    style={{
-                      padding: "8px 14px",
-                      background: "#1e40af",
-                      color: "#fff",
-                      border: "none",
-                      borderRadius: "4px",
-                      opacity: (currentPage === totalPages || rowsPerPage === Infinity) ? 0.5 : 1,
-                    }}
-                  >
-                    Next ›
-                  </button>
-                </div>
-              </div>
-          </>
-        </div>
+                      {!!rows && (rows || []).map(renderRow)}
+                    </Fragment>
+                  ))
+                ) : (
+                  currentRows.map(renderRow)
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* MODAL - Fixed Size & Stable */}
@@ -635,8 +822,8 @@ export default function ProjectsPage() {
                 style={{
                   padding: "24px",
                   borderBottom: "1px solid #eee",
-                  backgroundColor: "#1e40af",
-                  color: "#fff",
+                  backgroundColor: "#aabd3f",
+                  color: "#243014",
                   display: "flex",
                   alignItems: "center",
                   flexShrink: 0,
@@ -650,12 +837,15 @@ export default function ProjectsPage() {
                     Phone: {selectedApp.phone_number || "-"} | City: {selectedApp.city || "-"}
                   </p>
                 </div>
-                <button
-                  onClick={closeModal}
-                  style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
-                >
-                  ×
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: "12px", flexShrink: 0 }}>
+                  <RecordPager index={navIndex} total={navList.length} onPrev={showPrevApp} onNext={showNextApp} />
+                  <button
+                    onClick={closeModal}
+                    style={{ background: "none", border: "none", fontSize: "28px", cursor: "pointer", color: "#fff" }}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
 
               {/* Tabs */}
@@ -669,8 +859,8 @@ export default function ProjectsPage() {
                       border: "none",
                       background: "none",
                       fontWeight: activeTab === tab ? "600" : "400",
-                      color: activeTab === tab ? "#1e40af" : "#666",
-                      borderBottom: activeTab === tab ? "3px solid #1e40af" : "none",
+                      color: activeTab === tab ? "#aabd3f" : "#666",
+                      borderBottom: activeTab === tab ? "3px solid #aabd3f" : "none",
                       cursor: "pointer",
                     }}
                   >
@@ -718,8 +908,8 @@ export default function ProjectsPage() {
                           disabled={notesLoading}
                           style={{
                             padding: "10px 20px",
-                            backgroundColor: "#2563eb",
-                            color: "white",
+                            backgroundColor: "#c2d45e",
+                            color: "#243014",
                             border: "none",
                             borderRadius: "6px",
                             fontWeight: "500",
@@ -761,10 +951,10 @@ export default function ProjectsPage() {
                                       width: "100%",
                                       padding: "10px",
                                       borderRadius: "6px",
-                                      border: "1px solid #3b82f6",
-                                      backgroundColor: "#eff6ff",
+                                      border: "1px solid #c2d45e",
+                                      backgroundColor: "#f1f6d6",
                                       fontWeight: "500",
-                                      color: "#1e40af",
+                                      color: "#4a5a12",
                                     }}
                                   />
                                 </div>
@@ -883,7 +1073,7 @@ export default function ProjectsPage() {
                         <div style={{ overflowX: "auto", borderRadius: "8px", boxShadow: "0 4px 6px -1px rgba(0,0,0,0.1)" }}>
                           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "14px" }}>
                             <thead>
-                              <tr style={{ backgroundColor: "#2563eb", color: "white" }}>
+                              <tr style={{ backgroundColor: "#c2d45e", color: "#243014" }}>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Date</th>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Member Name</th>
                                 <th style={{ padding: "14px 16px", textAlign: "left", fontWeight: "600" }}>Notes</th>
@@ -931,8 +1121,8 @@ export default function ProjectsPage() {
                   onClick={closeModal}
                   style={{
                     padding: "10px 24px",
-                    background: "#1e40af",
-                    color: "#fff",
+                    background: "#aabd3f",
+                    color: "#243014",
                     border: "none",
                     borderRadius: "6px",
                     fontSize: "16px",

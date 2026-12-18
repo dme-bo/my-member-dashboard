@@ -1,5 +1,93 @@
 {
   "rewrites": [
-    { "source": "/(.*)", "destination": "/index.html" }
-  ]
+    {
+      "source": "/api/:action(send-workshop-reminders|send-workshop-feedback|send-workshop-message|send-workshop-summary|drive-upload|send-app-invite)",
+      "destination": "/api/workshop?action=:action"
+    },
+    {
+      "source": "/api/:action(parse-community-job-photos|fetch-community-jobs)",
+      "destination": "/api/community-jobs?action=:action"
+    },
+    {
+      "source": "/api/send-weekly-report",
+      "destination": "/api/send-daily-report?period=weekly"
+    },
+    {
+      "source": "/api/clients-joined",
+      "destination": "/api/hr-employees?action=clients-joined"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/send-followup-reminders",
+      "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/send-daily-report",
+      "schedule": "30 12 * * *"
+    },
+    {
+      "path": "/api/send-weekly-report",
+      "schedule": "30 12 * * 6"
+    },
+    {
+      "path": "/api/send-allocation-summary",
+      "schedule": "30 10 * * *"
+    },
+    {
+      "path": "/api/deactivate-inactive-partners",
+      "schedule": "0 2 * * *"
+    },
+    {
+      "path": "/api/send-birthday-messages",
+      "schedule": "30 2 * * *"
+    },
+    {
+      "path": "/api/send-workshop-reminders",
+      "schedule": "30 4 * * *"
+    },
+    {
+      "path": "/api/send-app-invite",
+      "schedule": "30 3 * * *"
+    },
+    {
+      "path": "/api/send-app-invite?run=2",
+      "schedule": "40 3 * * *"
+    },
+    {
+      "path": "/api/send-app-invite?run=3",
+      "schedule": "50 3 * * *"
+    },
+    {
+      "path": "/api/fetch-community-jobs",
+      "schedule": "30 15 * * *"
+    }
+  ],
+  "functions": {
+    "api/send-daily-report.js": {
+      "maxDuration": 30
+    },
+    "api/send-allocation-summary.js": {
+      "maxDuration": 30
+    },
+    "api/deactivate-inactive-partners.js": {
+      "maxDuration": 60
+    },
+    "api/send-birthday-messages.js": {
+      "maxDuration": 60
+    },
+    "api/workshop.js": {
+      "maxDuration": 60
+    },
+    "api/community-jobs.js": {
+      "maxDuration": 300
+    },
+    "api/candidate-status.js": {
+      "maxDuration": 60
+    }
+  }
 }

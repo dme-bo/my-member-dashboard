@@ -2,10 +2,12 @@
    DESIGN TOKENS
    ============================================================ */
 :root {
-  --primary:        #1976d2;
-  --primary-dark:   #1565c0;
-  --primary-light:  #e3f2fd;
-  --primary-muted:  rgba(25, 118, 210, 0.08);
+  --primary:        #c2d45e;
+  --primary-dark:   #aabd3f;
+  --primary-light:  #f1f6d6;
+  --primary-muted:  rgba(194, 212, 94, 0.08);
+  --primary-text:   #5f6f14; /* green used as text/links on white */
+  --on-primary:     #243014; /* text on a green fill */
   --white:          #ffffff;
   --bg:             #f5f7fa;
   --text:           #1a2332;
@@ -51,59 +53,91 @@ body {
    ============================================================ */
 .sidebar {
   width: 240px;
-  background: var(--white);
+  background: #ffffff;
   position: fixed;
   height: 100vh;
-  overflow-y: auto;
   z-index: 100;
-  border-right: 1px solid var(--border);
-  box-shadow: 2px 0 12px rgba(0,0,0,0.06);
+  border-right: 1px solid #dde1e7;
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-header {
+  height: 56px;
+  flex-shrink: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-bottom: none;
+  background: #fff;
+  color: var(--on-primary);
+}
+
+.logo-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #fff; /* the logo is the same green as the header, so it sits on white */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+/* The wordmark fills the whole header strip (white, because its olive icon is the
+   same green as the sidebar). */
+.brand-logo {
+  flex: 1;
+  align-self: stretch;
+  min-width: 0;
+  padding: 5px 14px;
+  background: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.brand-logo img {
+  height: 100%;
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.logo-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.sidebar-header h3 {
+  font-size: 17px;
+  font-weight: 700;
+  margin: 0;
+  color: var(--on-primary);
+  letter-spacing: -0.01em;
+}
+
+.sidebar-menu {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 12px 12px;
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
 
-.sidebar-header {
-  background: var(--primary);
-  padding: 22px 20px 20px;
-  text-align: center;
-  color: var(--white);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-}
-
-.logo-circle {
-  width: 44px;
-  height: 44px;
-  background: rgba(255,255,255,0.18);
-  border: 2px solid rgba(255,255,255,0.35);
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 800;
-  font-size: 18px;
-  color: var(--white);
-  letter-spacing: 0.5px;
-}
-
-.sidebar-header h3, .sidebar-header h2 {
-  font-size: 15px;
-  font-weight: 700;
-  margin: 0;
-  color: var(--white);
-}
-
-.sidebar-header p {
-  font-size: 11.5px;
-  margin: 0;
-  opacity: 0.8;
-  color: var(--white);
-}
-
-.sidebar-menu {
-  padding: 10px 8px 20px;
+.sidebar-section-label {
+  padding: 0 12px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
 }
 
 /* NavLink renders as <a>, so style both .menu-item and .sidebar-menu a */
@@ -111,31 +145,63 @@ body {
 .sidebar-menu a {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 11px;
+  height: 40px;
+  padding: 0 12px;
   color: var(--text-secondary);
   text-decoration: none;
-  border-radius: var(--radius-sm);
+  border-radius: 6px;
   margin: 2px 0;
   font-size: 13.5px;
-  font-weight: 500;
+  font-weight: 400;
   transition: background 0.15s ease, color 0.15s ease;
 }
 
 .menu-item:hover,
 .sidebar-menu a:hover {
   background: var(--primary-light);
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .menu-item.active,
 .sidebar-menu a.active {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   font-weight: 600;
 }
 
-.menu-icon { font-size: 17px; flex-shrink: 0; }
+.menu-item.active::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fff;
+  margin-left: auto;
+}
+
+.sidebar-footer {
+  flex-shrink: 0;
+  border-top: 1px solid #dde1e7;
+}
+
+.sidebar-help {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 56px;
+  padding: 0 24px;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+
+.sidebar-footer-note {
+  padding: 12px 24px;
+  border-top: 1px solid #dde1e7;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.menu-icon { font-size: 18px; flex-shrink: 0; }
 
 /* Submenu */
 .submenu {
@@ -163,7 +229,7 @@ body {
 .submenu-item.active,
 .submenu a.active {
   background: var(--primary);
-  color: var(--white) !important;
+  color: var(--on-primary) !important;
 }
 
 .submenu-icon { font-size: 13px; }
@@ -232,7 +298,7 @@ body {
   font-size: 20px;
 }
 
-.card-icon.blue   { background: var(--primary); }
+.card-icon.blue   { background: var(--primary); color: #243014; }
 .card-icon.red    { background: #e53935; }
 .card-icon.new    { background: #43a047; }
 .card-icon.quarter{ background: #fb8c00; }
@@ -257,7 +323,7 @@ body {
 }
 
 /* Color helpers */
-.blue   { color: var(--primary); }
+.blue   { color: var(--primary-text); }
 .green  { color: #43a047; }
 .purple { color: #7e57c2; }
 .orange { color: #fb8c00; }
@@ -309,6 +375,12 @@ body {
   border: 1px solid var(--border);
   overflow: hidden;
   scrollbar-gutter: stable;
+  /* A flex child inside .content-with-sidebar defaults to shrink-to-fit
+     content width; pages with no sidebar rendered (Recruitment/Projects/
+     TempStaff) were left with the table/card grid only filling part of the
+     row, most visible once a Kanban card grid replaced the plain table. */
+  flex: 1;
+  min-width: 0;
 }
 
 .table-wrapper {
@@ -325,7 +397,7 @@ table {
 
 th {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   padding: 12px 14px;
   text-align: left;
   font-size: 12.5px;
@@ -365,7 +437,7 @@ tr:hover { background: var(--primary-muted); }
 .page-header h1, .page-headers h1 {
   font-size: 22px;
   font-weight: 700;
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .member-row {
@@ -379,7 +451,7 @@ tr:hover { background: var(--primary-muted); }
 
 .member-name {
   font-weight: 600;
-  color: var(--primary);
+  color: var(--primary-text);
   font-size: 13px;
 }
 
@@ -400,7 +472,7 @@ th.sticky-name {
 /* Total count badge */
 .total-count-badge {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   padding: 8px 20px;
   border-radius: 20px;
   font-weight: 600;
@@ -478,7 +550,7 @@ th.sticky-name {
 
 .nav-btn:hover:not(:disabled) {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   border-color: var(--primary);
 }
 
@@ -505,7 +577,7 @@ th.sticky-name {
 
 .btn.primary {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
 }
 .btn.primary:hover { background: var(--primary-dark); }
 
@@ -518,7 +590,7 @@ th.sticky-name {
 
 .btn-view {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   border: none;
   padding: 5px 13px;
   border-radius: var(--radius-sm);
@@ -531,7 +603,7 @@ th.sticky-name {
 
 .btn-outline {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   border: none;
   padding: 9px 18px;
   border-radius: var(--radius-sm);
@@ -543,7 +615,7 @@ th.sticky-name {
 .btn-outline:hover { background: var(--primary-dark); }
 
 /* Legacy modal footer buttons */
-.btn-primary { background: var(--primary); color: var(--white); border: none; padding: 8px 16px; border-radius: var(--radius-sm); cursor: pointer; font-weight: 600; }
+.btn-primary { background: var(--primary); color: var(--on-primary); border: none; padding: 8px 16px; border-radius: var(--radius-sm); cursor: pointer; font-weight: 600; }
 .btn-success { background: #43a047; color: var(--white); border: none; padding: 8px 16px; border-radius: var(--radius-sm); cursor: pointer; font-weight: 600; }
 .btn-danger  { background: #e53935; color: var(--white); border: none; padding: 8px 16px; border-radius: var(--radius-sm); cursor: pointer; font-weight: 600; }
 
@@ -576,7 +648,7 @@ th.sticky-name {
 .modal-header {
   padding: 18px 22px;
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   display: flex;
   justify-content: space-between;
@@ -587,13 +659,13 @@ th.sticky-name {
   margin: 0;
   font-size: 18px;
   font-weight: 700;
-  color: var(--white);
+  color: var(--on-primary);
 }
 
 .close-btn {
   background: none;
   border: none;
-  color: var(--white);
+  color: var(--on-primary);
   font-size: 26px;
   cursor: pointer;
   line-height: 1;
@@ -638,7 +710,7 @@ th.sticky-name {
 
 .tab.active {
   border-bottom-color: var(--primary);
-  color: var(--primary);
+  color: var(--primary-text);
   font-weight: 700;
 }
 
@@ -661,7 +733,7 @@ th.sticky-name {
 
 .status.placed { background: #dcfce7; color: #166534; }
 .status.active { background: #fef9c3; color: #854d0e; }
-.status.new    { background: #dbeafe; color: #1e40af; }
+.status.new    { background: #e6eeb0; color: #4a5a12; }
 .status.open   { background: #cffafe; color: #0e7490; }
 .status.in-progress { background: #fef3c7; color: #92400e; }
 
@@ -703,7 +775,7 @@ th.sticky-name {
 .filter-header h3 {
   font-size: 15px;
   font-weight: 700;
-  color: var(--primary);
+  color: var(--primary-text);
 }
 
 .clear-all {
@@ -765,7 +837,7 @@ th.sticky-name {
 
 .filter-chip {
   background: var(--primary-light);
-  color: var(--primary);
+  color: var(--primary-text);
   padding: 5px 11px;
   border-radius: 20px;
   font-size: 12.5px;
@@ -778,8 +850,8 @@ th.sticky-name {
 .filter-chip button {
   width: 17px;
   height: 17px;
-  background: rgba(25,118,210,0.2);
-  color: var(--primary);
+  background: rgba(194, 212, 94,0.2);
+  color: var(--primary-text);
   border: none;
   border-radius: 50%;
   font-size: 13px;
@@ -795,7 +867,7 @@ th.sticky-name {
 
 .filter-chip button:hover {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
 }
 
 /* Filter options (checkbox list) */
@@ -829,7 +901,7 @@ th.sticky-name {
 .filter-btn.active,
 .filter-btn:hover {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   border-color: var(--primary);
 }
 
@@ -899,7 +971,7 @@ th.sticky-name {
 
 .temp-staff-table.clean th {
   background: var(--primary);
-  color: var(--white);
+  color: var(--on-primary);
   padding: 13px 14px;
   font-weight: 600;
 }
@@ -914,7 +986,7 @@ th.sticky-name {
 
 .temp-role-badge {
   background: var(--primary-light);
-  color: var(--primary);
+  color: var(--primary-text);
   padding: 3px 10px;
   border-radius: 20px;
   font-size: 12px;
@@ -959,7 +1031,7 @@ th.sticky-name {
 .search-input:focus, .big-search-input:focus {
   outline: none;
   border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(25,118,210,0.1);
+  box-shadow: 0 0 0 3px rgba(194, 212, 94,0.1);
 }
 
 /* ============================================================
@@ -996,11 +1068,12 @@ th.sticky-name {
   justify-content: center;
   flex-shrink: 0;
 }
-.bg-blue   { background: var(--primary); }
+.bg-blue   { background: var(--primary); color: #243014; }
 .bg-green  { background: #43a047; }
 .bg-cyan   { background: #00897b; }
 .bg-purple { background: #7e57c2; }
 .icon-wrapper svg { color: var(--white); }
+.bg-blue svg { color: var(--on-primary); }
 
 .stat-label { font-size: 13px; color: var(--text-muted); margin-bottom: 4px; }
 .stat-value { font-size: 26px; font-weight: 700; color: var(--text); }
@@ -1052,7 +1125,7 @@ th.sticky-name {
 /* Tables section */
 .tables-section { display: grid; grid-template-columns: 2fr 1fr; gap: 22px; margin-bottom: 28px; }
 .table-container h3 {
-  color: var(--primary);
+  color: var(--primary-text);
   margin-bottom: 14px;
   padding-bottom: 10px;
   border-bottom: 2px solid var(--primary-light);
@@ -1101,3 +1174,85 @@ th.sticky-name {
   .stats-grid { grid-template-columns: 1fr; }
   .chart-container { height: 260px; }
 }
+
+/* ============================================================
+   PAGE HEADER BAND — the white block under the navbar on every list page.
+   Content box is 120px tall (34 title row + 10 + 34 search row + 10 + 32
+   pager row) inside 12px/32px/10px padding, matching the design artboard.
+   !important because each page also styles its own header class.
+   ============================================================ */
+.page-header-band {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 10px !important;
+  padding: 12px 32px 10px !important;
+  margin: 0 !important;
+  min-height: 0 !important;
+  border-bottom: none !important;
+  box-sizing: border-box !important;
+  width: 100%;
+  background: #fff;
+}
+.page-header-band > * { margin: 0 !important; min-height: 0 !important; align-self: stretch !important; width: auto !important; box-sizing: border-box; }
+.page-header-band > :nth-child(1) { height: 34px; flex-wrap: nowrap !important; }
+.page-header-band > :nth-child(2) { min-height: 34px !important; }
+.page-header-band > :nth-child(3) { height: 32px; flex-wrap: nowrap !important; }
+.page-header-band h1 { font-size: 22px !important; font-weight: 600 !important; letter-spacing: 0 !important; line-height: 1.2 !important; color: #1d2127 !important; white-space: nowrap; }
+.page-header-band > :nth-child(3) :is(button, select) { height: 30px !important; max-height: 30px; }
+@media (max-width: 767px) {
+  .page-header-band { padding: 12px 16px 10px !important; }
+  .page-header-band > :nth-child(1),
+  .page-header-band > :nth-child(3) { height: auto; flex-wrap: wrap !important; }
+}
+
+/* "N selected · Action" — centred in the header band's pager row. */
+.page-header-band > :nth-child(3) { position: relative; }
+.selection-action-center {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  z-index: 5;
+}
+@media (max-width: 767px) {
+  .selection-action-center { position: static; transform: none; }
+}
+
+/* ============================================================
+   FULL-HEIGHT LIST PAGES — navbar + header band stay put, only the table
+   (or kanban board) scrolls, and it runs to the bottom of the window.
+   page-fill        page root: exactly one window tall below the 56px navbar
+   page-fill-mid    wrappers between the root and the scroller
+   page-fill-scroll the element that scrolls (table wrapper / kanban board)
+   ============================================================ */
+.page-fill {
+  height: calc(100vh - 56px) !important;
+  flex: 0 0 auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+}
+.page-fill-mid {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  margin: 0 !important;
+  overflow: hidden !important;
+}
+.page-fill-scroll {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  overflow: auto !important;
+}
+.page-fill .page-header-band { flex-shrink: 0; }
+
+/* Google Places suggestion list (LocationAutocompleteInput) is appended to
+   <body> with z-index 1000, which put it behind our modals (z-index 2000–3000)
+   — the list loaded but was invisible. Keep it above every overlay. */
+.pac-container { z-index: 10000 !important; }

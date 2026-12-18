@@ -1,7 +1,7 @@
 // src/pages/TagUploadPage.jsx
 import { useMemo, useRef, useState } from "react";
 import Papa from "papaparse";
-import { doc, writeBatch, db } from "../firestoreClient";
+import { doc, writeBatch, db, serverTimestamp } from "../firestoreClient";
 import { FaFileUpload, FaCheckCircle } from "react-icons/fa";
 
 const BATCH_CHUNK_SIZE = 400;
@@ -160,6 +160,7 @@ export default function TagUploadPage({ memberRecords = [], membersLoading = fal
           batch.update(doc(db, "users", row.member.id), {
             tags: row.newTags,
             Tags: row.newTags.join(", "),
+            taggedAt: serverTimestamp(),
           });
         });
         await batch.commit();
@@ -195,8 +196,8 @@ export default function TagUploadPage({ memberRecords = [], membersLoading = fal
             style={{
               display: "inline-flex", alignItems: "center", gap: 8,
               padding: "11px 20px", borderRadius: 10, border: "none",
-              background: membersLoading || parsing ? "#90caf9" : "#1976d2",
-              color: "#fff", fontWeight: 700, fontSize: 14,
+              background: membersLoading || parsing ? "#d9e49a" : "#c2d45e",
+              color: "#243014", fontWeight: 700, fontSize: 14,
               cursor: membersLoading || parsing ? "not-allowed" : "pointer",
             }}
           >
@@ -239,7 +240,7 @@ export default function TagUploadPage({ memberRecords = [], membersLoading = fal
                 disabled={applying || updatable.length === 0}
                 style={{
                   padding: "11px 22px", borderRadius: 10, border: "none",
-                  background: applying || updatable.length === 0 ? "#90caf9" : "#16a34a",
+                  background: applying || updatable.length === 0 ? "#d9e49a" : "#16a34a",
                   color: "#fff", fontWeight: 700, fontSize: 14,
                   cursor: applying || updatable.length === 0 ? "not-allowed" : "pointer",
                 }}

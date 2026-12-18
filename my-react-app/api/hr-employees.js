@@ -1,6 +1,12 @@
+import clientsJoined from "./_lib/handlers/clients-joined.js";
+
 const HR_EMPLOYEES_API_URL = "https://hr.briskolive.com/api/external/employees";
 
+// Also serves /api/clients-joined (vercel.json rewrites it to ?action=clients-joined)
+// — Vercel Hobby allows at most 12 functions per deployment.
 export default async function handler(req, res) {
+  if (req.query?.action === "clients-joined") return clientsJoined(req, res);
+
   if (req.method !== "GET") {
     res.setHeader("Allow", "GET");
     return res.status(405).json({ error: "Method not allowed" });

@@ -1,34 +1,43 @@
 // src/components/Sidebar.jsx
+import { memo } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 
-// Icons from react-icons (feel free to choose different ones)
 import {
-  MdDashboard,
-  MdPeople,           // Members Master List
-  MdLocationOn,       // Member Location
-  MdAssignment,       // Applications
-  MdWork,             // Requirements
-  MdForum,            // Interactions
-  MdEmail,            // Newsletter
-  MdSettings,         // Configuration
-  MdLeaderboard       // Scoring
-} from "react-icons/md";
+  LuLayoutDashboard,
+  LuUsers,
+  LuMapPin,
+  LuClipboardList,
+  LuBriefcase,
+  LuBriefcaseBusiness,
+  LuMessagesSquare,
+  LuLandmark,
+  LuPresentation,
+  LuMail,
+  LuChartNoAxesColumn,
+  LuSettings,
+  LuCircleHelp,
+  } from "react-icons/lu";
 
 import {
   FaUserTie,          // TCS / Temp Staffing
   FaBriefcase,        // Recruitment
   FaTasks,            // Projects
-  FaLandmark,         // Regimental Centers
-  FaChalkboardTeacher, // Training
-  FaTags              // Bulk Tag Upload
 } from "react-icons/fa";
+import { LuIndianRupee } from "react-icons/lu";
 
-export default function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }) {
+// Escalations is hidden from the menu for now; the /interactions route still works.
+const SHOW_ESCALATIONS = false;
+// Job Review is hidden from the menu for now; the /job-review route still works.
+const SHOW_JOB_REVIEW = false;
+
+function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }) {
   const location = useLocation();
   const isDashboardActive = location.pathname === "/";
   const isMemberListActive = location.pathname === "/memberlist";
   const isMemberLocationActive = location.pathname === "/member-location";
   const isRequirementsActive = location.pathname === "/requirements";
+  const isCommunityJobsActive = location.pathname === "/community-jobs";
+  const isJobReviewActive = location.pathname === "/job-review";
   const isInteractionsActive = location.pathname === "/interactions";
   const isRegimentalCentersActive = location.pathname === "/regimental-centers";
   const isTrainingActive = location.pathname === "/training";
@@ -36,6 +45,7 @@ export default function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }
   const isConfigurationActive = location.pathname === "/configuration";
   const isScoringActive = location.pathname === "/scoring";
   const isTagUploadActive = location.pathname === "/tag-upload";
+  const isFinanceUploadActive = location.pathname === "/finance-upload";
 
   // Determine if "Member Applications" parent should look active
   const isApplicationsActive =
@@ -52,16 +62,12 @@ export default function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }
   return (
     <aside className="sidebar">
       <div className="sidebar-header">
-        <div className="logo-circle">BO</div>
-        <div>
-          <h3>Brisk Olive</h3>
-          <p>Members Dashboard</p>
-        </div>
+        <div className="brand-logo"><img src="/brisk-olive-logo.png" alt="Brisk Olive" /></div>
       </div>
 
       <nav className="sidebar-menu">
         <NavLink to="/" className={`menu-item ${isDashboardActive ? "active" : ""}`} end onClick={() => onMenuClick?.(null)}>
-          <MdDashboard className="menu-icon" />
+          <LuLayoutDashboard className="menu-icon" />
           <span>Dashboard</span>
         </NavLink>
 
@@ -72,12 +78,12 @@ export default function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }
           onMouseEnter={() => onMemberListHover?.()}
           onFocus={() => onMemberListHover?.()}
         >
-          <MdPeople className="menu-icon" />
-          <span>Members Master List</span>
+          <LuUsers className="menu-icon" />
+          <span>Members List</span>
         </NavLink>
 
         <NavLink to="/member-location" className={`menu-item ${isMemberLocationActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
-          <MdLocationOn className="menu-icon" />
+          <LuMapPin className="menu-icon" />
           <span>Members Location</span>
         </NavLink>
 
@@ -87,7 +93,7 @@ export default function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }
           className={`menu-item ${isApplicationsActive ? "active" : ""}`}
           onClick={handleApplicationsClick}
         >
-          <MdAssignment className="menu-icon" />
+          <LuClipboardList className="menu-icon" />
           <span>Members Applications</span>
           {/* <span className="arrow">
             {isApplicationsExpanded ? <MdExpandLess /> : <MdExpandMore />}
@@ -121,37 +127,56 @@ export default function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }
         )}
 
         <NavLink to="/requirements" className={`menu-item ${isRequirementsActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
-          <MdWork className="menu-icon" />
+          <LuBriefcase className="menu-icon" />
           <span>Requirements</span>
         </NavLink>
 
-        <NavLink to="/interactions" className={`menu-item ${isInteractionsActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
-          <MdForum className="menu-icon" />
-          <span>Escalations</span>
+        <NavLink to="/community-jobs" className={`menu-item ${isCommunityJobsActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
+          <LuBriefcaseBusiness className="menu-icon" />
+          <span>Community Jobs</span>
         </NavLink>
 
+        {SHOW_JOB_REVIEW && (
+          <NavLink to="/job-review" className={`menu-item ${isJobReviewActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
+            <LuBriefcase className="menu-icon" />
+            <span>Job Review</span>
+          </NavLink>
+        )}
+
+        {SHOW_ESCALATIONS && (
+          <NavLink to="/interactions" className={`menu-item ${isInteractionsActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
+            <LuMessagesSquare className="menu-icon" />
+            <span>Escalations</span>
+          </NavLink>
+        )}
+
         <NavLink to="/regimental-centers" className={`menu-item ${isRegimentalCentersActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
-          <FaLandmark className="menu-icon" />
+          <LuLandmark className="menu-icon" />
           <span>Regimental Centers</span>
         </NavLink>
 
         <NavLink to="/training" className={`menu-item ${isTrainingActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
-          <FaChalkboardTeacher className="menu-icon" />
-          <span>Training</span>
+          <LuPresentation className="menu-icon" />
+          <span>Workshop</span>
         </NavLink>
 
         <NavLink to="/newsletter" className={`menu-item ${isNewsletterActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
-          <MdEmail className="menu-icon" />
+          <LuMail className="menu-icon" />
           <span>News Letter</span>
         </NavLink>
 
         <NavLink to="/scoring" className={`menu-item ${isScoringActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
-          <MdLeaderboard className="menu-icon" />
+          <LuChartNoAxesColumn className="menu-icon" />
           <span>Scoring</span>
         </NavLink>
 
+        <NavLink to="/finance-upload" className={`menu-item ${isFinanceUploadActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
+          <LuIndianRupee className="menu-icon" />
+          <span>Finance Upload</span>
+        </NavLink>
+
         <NavLink to="/configuration" className={`menu-item ${isConfigurationActive ? "active" : ""}`} onClick={() => onMenuClick?.(null)}>
-          <MdSettings className="menu-icon" />
+          <LuSettings className="menu-icon" />
           <span>Configuration</span>
         </NavLink>
 
@@ -160,6 +185,16 @@ export default function Sidebar({ expandedMenu, onMenuClick, onMemberListHover }
           <span>Bulk Tag Upload</span>
         </NavLink> */}
       </nav>
+
+      <div className="sidebar-footer">
+        <div className="sidebar-help">
+          <LuCircleHelp className="menu-icon" />
+          <span>Help &amp; support</span>
+        </div>
+        <div className="sidebar-footer-note">Brisk Olive · Members</div>
+      </div>
     </aside>
   );
 }
+
+export default memo(Sidebar);
