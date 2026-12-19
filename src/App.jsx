@@ -19,6 +19,8 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import SkeletonLoader from "./components/SkeletonLoader";
 import { normalizeMemberRecord } from "./utils/memberFields";
 import { readMemberCache, writeMemberCache } from "./utils/memberCache";
+import { MEMBER_LIST_FIELDS } from "./utils/memberListFields";
+import { fetchSnapshotMeta, loadChangedRecords, loadSnapshotRecords, mergeRecords } from "./utils/memberSnapshotClient";
 import { membersData } from "./data/membersData";
 import { useFilters } from "./hooks/useFilters";
 import "./App.css";
@@ -87,28 +89,6 @@ function PageLoadingSpinner() {
 // ------------------------------------------------------------------
 const MEMBER_CHUNK = 500;
 
-// The only "users" fields the dashboard reads (every field name in the
-// collection was checked against the source; unreferenced ones — ID-document
-// photos/numbers, bank details, agreements, etc. — are left out), plus the ones
-// the app writes back (tags/skills/regional-partner) so they survive a reload.
-// Applied as a Firestore field mask, so the unused fields are never read over
-// the wire at all: measured ~38% faster page reads and ~31% smaller payload.
-// If a new users-doc field is ever read in the UI, add it here.
-const MEMBER_LIST_FIELDS = [
-  "uid", "email", "phone_number", "display_name", "dateofbirth", "photo_url", "first_name", "last_name",
-  "member_id", "entry_date", "country", "whatsapp", "state", "district", "city", "permanent_address",
-  "gender", "pincode", "service", "rank", "level", "trade", "year_of_commission",
-  "actual_plan_date_of_retirement", "actual_retirement", "apply_job", "open_jobs", "education",
-  "govt_experience", "corporate_experience", "total_experience", "work_experience", "it_skills", "mba",
-  "english", "current_ctc", "expected_ctc", "notice_period", "current_location", "preferred_job_location",
-  "temp_staff", "father_name", "mother_name", "ifsc_code", "aadhaar_number", "pan_number",
-  "current_projects", "open_projects", "volunteer", "areas", "tags", "latlong", "resume_fileurl",
-  "BOCategory", "lng", "lat", "created_time", "category", "skills", "Skills", "organization",
-  "tcs_coordinator", "Tags", "graduation_course", "location", "retirement_date", "skillsUpdatedAt",
-  "regional_partner_criteria", "is_regional_partner", "regional_partner_status",
-  "regional_partner_marked_at", "regional_partner_auto_inactivated_at", "regional_partner_inactive_reason",
-  "phoneNumber", "phone", "createdAt", "taggedAt", "projects",
-];
 
 // ------------------------------------------------------------------
 // Main layout
@@ -153,6 +133,36 @@ function Layout() {
         setMemberRecords(cached.records);
         setMembersLoading(false);
         usedCache = true;
+      }
+
+      // Normal path: the daily member snapshot + members changed since it was
+      // built — a handful of Firestore reads instead of one per member (~18,700).
+      // The full scan below only runs when no snapshot exists yet, or when the
+      // snapshot service fails and there is nothing cached to show instead.
+      try {
+        const meta = await fetchSnapshotMeta();
+        if (cancelled) return;
+        if (meta) {
+          const base = cached?.snapId === meta.snapId && cached.records?.length
+            ? cached.records // same snapshot as last visit: nothing to download
+            : await loadSnapshotRecords(meta);
+          if (cancelled) return;
+          const changed = await loadChangedRecords(meta.builtAt);
+          if (cancelled) return;
+          const merged = mergeRecords(base, changed);
+          setMemberRecords(merged);
+          setMembersLoading(false);
+          void writeMemberCache(merged, { snapId: meta.snapId, builtAt: meta.builtAt });
+          return;
+        }
+      } catch (error) {
+        console.warn("Member snapshot load failed:", error);
+        if (cancelled) return;
+        if (usedCache) {
+          // Keep showing the cached list rather than spend a full read.
+          setMembersLoading(false);
+          return;
+        }
       }
 
       try {

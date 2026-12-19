@@ -1,3 +1,5 @@
+import { memberChangeStamp } from "./memberSnapshot.js";
+
 // Regional partner auto-inactivation.
 //
 // An Active regional partner is switched to Inactive when NOTHING has happened
@@ -127,6 +129,7 @@ export async function inactivatePartners(db, partners, { now = new Date() } = {}
       regional_partner_status: "Inactive",
       regional_partner_auto_inactivated_at: now,
       regional_partner_inactive_reason: AUTO_INACTIVE_REASON,
+      ...memberChangeStamp(), // so the dashboard picks the change up (memberSnapshot.js)
     })
   );
   await batch.commit();
