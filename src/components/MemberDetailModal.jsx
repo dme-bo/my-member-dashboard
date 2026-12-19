@@ -1491,17 +1491,7 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
         padding: compact ? "10px 12px" : "14px 18px", borderRadius: "12px",
         background: "#fafaf6", border: "1px solid #e7e9df",
       }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap", marginBottom: compact ? "8px" : "10px" }}>
-          <span style={cardLabelStyle}>Rating</span>
-          <label style={{
-            display: "inline-flex", alignItems: "center", gap: "8px", padding: compact ? "4px 8px" : "6px 12px", borderRadius: "8px", cursor: "pointer",
-            border: blacklisted ? "1px solid #dc2626" : "1px solid #d1d5db", background: blacklisted ? "#dc2626" : "#fff",
-            color: blacklisted ? "#fff" : "#374151", fontSize: compact ? "12px" : "13.5px", fontWeight: 600, userSelect: "none",
-          }}>
-            <input type="checkbox" checked={blacklisted} onChange={toggleBlacklist} style={{ width: 15, height: 15, accentColor: "#7f1d1d", cursor: "pointer", margin: 0 }} />
-            {blacklisted ? "Blacklisted" : "Mark as blacklisted"}
-          </label>
-        </div>
+        <div style={{ ...cardLabelStyle, marginBottom: compact ? "8px" : "10px" }}>Rating</div>
           <div style={{ display: "flex", alignItems: "center", gap: compact ? "4px" : "6px", flexWrap: "wrap" }}>
             {[1, 2, 3, 4, 5].map((star) => (
               <button
@@ -1519,6 +1509,28 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
             ))}
             <span style={{ marginLeft: "10px", fontSize: compact ? "12px" : "14px", fontWeight: 600, color: stars ? "#92400e" : "#9ca3af" }}>
               {stars ? `${stars} / 5` : "Click a star"}
+            </span>
+          </div>
+          {/* Blacklisted: a black star under the 5 stars (grey until selected). */}
+          <div style={{ display: "flex", alignItems: "center", gap: compact ? "4px" : "6px", marginTop: compact ? "6px" : "10px" }}>
+            <button
+              type="button"
+              onClick={toggleBlacklist}
+              aria-pressed={blacklisted}
+              aria-label={blacklisted ? "Blacklisted (click to remove)" : "Mark as blacklisted"}
+              title={blacklisted ? "Blacklisted (click to remove)" : "Mark as blacklisted"}
+              style={{
+                border: "none", background: "none", padding: "0 2px", cursor: "pointer", lineHeight: 1,
+                fontSize: compact ? "22px" : "30px", color: blacklisted ? "#111827" : "#d1d5db",
+              }}
+            >
+              ★
+            </button>
+            <span
+              onClick={toggleBlacklist}
+              style={{ marginLeft: "10px", cursor: "pointer", userSelect: "none", fontSize: compact ? "12px" : "14px", fontWeight: blacklisted ? 800 : 600, color: blacklisted ? "#111827" : "#9ca3af" }}
+            >
+              {blacklisted ? "Blacklisted" : "Blacklisted (click the star to mark)"}
             </span>
           </div>
       </div>
