@@ -317,6 +317,47 @@ function clientsJoinedDevApi() {
   }
 }
 
+// Dev route for /api/member-snapshot (+ ?snap=&part=) and /api/build-member-snapshot.
+function memberSnapshotDevApi() {
+  return {
+    name: 'member-snapshot-dev-api',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const url = new URL(req.url, 'http://localhost')
+        const action = { '/api/member-snapshot': 'member-snapshot', '/api/build-member-snapshot': 'build-member-snapshot' }[url.pathname]
+        if (!action) return next()
+        try {
+          const env = loadEnv(server.config.mode, process.cwd(), '')
+          Object.assign(process.env, env)
+          const { default: handler } = await import('./api/_lib/handlers/member-snapshot.js')
+          req.query = { ...Object.fromEntries(url.searchParams), action }
+          const shimRes = {
+            statusCode: 200,
+            setHeader: (...args) => res.setHeader(...args),
+            status(code) {
+              this.statusCode = code
+              res.statusCode = code
+              return this
+            },
+            json(payload) {
+              res.statusCode = this.statusCode
+              res.setHeader('Content-Type', 'application/json')
+              res.end(JSON.stringify(payload))
+            },
+            end: (body) => res.end(body),
+          }
+          await handler(req, shimRes)
+        } catch (error) {
+          console.error('member-snapshot (dev) error:', error)
+          res.statusCode = 500
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ error: 'member-snapshot failed' }))
+        }
+      })
+    },
+  }
+}
+
 function sendAllocationSummaryDevApi() {
   return {
     name: 'send-allocation-summary-dev-api',
@@ -443,6 +484,7 @@ export default defineConfig({
     sendAllocationSummaryDevApi(),
     parseCommunityJobPhotosDevApi(),
     clientsJoinedDevApi(),
+    memberSnapshotDevApi(),
   ],
   // Always one copy of React, even if a dependency resolves its own.
   resolve: {

@@ -1,6 +1,11 @@
 import { FieldPath } from "firebase-admin/firestore";
 import { getAdminDb } from "./firebaseAdmin.js";
 import { marshalForClient, unmarshalFromClient } from "./firestoreMarshal.js";
+import { isUsersDocPath, memberChangeStamp } from "./memberSnapshot.js";
+
+// Writes to a member (users/{id}) are stamped so the dashboard's "changed since
+// the daily snapshot" query picks them up (see memberSnapshot.js).
+const withMemberStamp = (path, data) => (isUsersDocPath(path) ? { ...data, ...memberChangeStamp() } : data);
 
 function badRequest(message) {
   const err = new Error(message);
@@ -124,19 +129,20 @@ export async function handleFirestoreRequest(body, env) {
     }
     case "addDoc": {
       if (!body.path) throw badRequest("Missing path.");
-      const ref = await db.collection(body.path).add(unmarshalFromClient(body.data || {}, db));
+      const data = unmarshalFromClient(body.data || {}, db);
+      const ref = await db.collection(body.path).add(body.path === "users" ? { ...data, ...memberChangeStamp() } : data);
       invalidateCacheForPath(ref.path);
       return { id: ref.id, path: ref.path };
     }
     case "setDoc": {
       if (!body.path) throw badRequest("Missing path.");
-      await db.doc(body.path).set(unmarshalFromClient(body.data || {}, db), body.merge ? { merge: true } : {});
+      await db.doc(body.path).set(withMemberStamp(body.path, unmarshalFromClient(body.data || {}, db)), body.merge ? { merge: true } : {});
       invalidateCacheForPath(body.path);
       return { ok: true };
     }
     case "updateDoc": {
       if (!body.path) throw badRequest("Missing path.");
-      await db.doc(body.path).update(unmarshalFromClient(body.data || {}, db));
+      await db.doc(body.path).update(withMemberStamp(body.path, unmarshalFromClient(body.data || {}, db)));
       invalidateCacheForPath(body.path);
       return { ok: true };
     }
@@ -150,8 +156,8 @@ export async function handleFirestoreRequest(body, env) {
       const batch = db.batch();
       for (const op of body.ops || []) {
         if (!op.path) throw badRequest("Batch op missing path.");
-        if (op.type === "set") batch.set(db.doc(op.path), unmarshalFromClient(op.data || {}, db), op.merge ? { merge: true } : {});
-        else if (op.type === "update") batch.update(db.doc(op.path), unmarshalFromClient(op.data || {}, db));
+        if (op.type === "set") batch.set(db.doc(op.path), withMemberStamp(op.path, unmarshalFromClient(op.data || {}, db)), op.merge ? { merge: true } : {});
+        else if (op.type === "update") batch.update(db.doc(op.path), withMemberStamp(op.path, unmarshalFromClient(op.data || {}, db)));
         else if (op.type === "delete") batch.delete(db.doc(op.path));
         else throw badRequest(`Unknown batch op type: ${op.type}`);
       }

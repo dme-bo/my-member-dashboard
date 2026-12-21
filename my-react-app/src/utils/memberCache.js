@@ -16,7 +16,7 @@
 const DB_NAME = "members-dashboard-cache";
 const DB_VERSION = 1;
 const STORE_NAME = "snapshots";
-const CACHE_KEY = "users-collection-v5"; // v5: hasDisplayName also accepts first/last name; v4: records carry `projects` (Project filter); v3: hasDisplayName
+const CACHE_KEY = "users-collection-v6"; // v6: records may come from the daily snapshot (+ displayName); v5: hasDisplayName also accepts first/last name; v4: records carry `projects` (Project filter); v3: hasDisplayName
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -36,7 +36,7 @@ function openDb() {
   });
 }
 
-// Returns { records, savedAt } or null — never throws, so a blocked/disabled/
+// Returns { records, savedAt, snapId?, builtAt? } or null — never throws, so a blocked/disabled/
 // unavailable IndexedDB (private browsing, storage disabled, etc.) just means
 // "no cache", falling back to the normal network fetch.
 export async function readMemberCache() {
@@ -58,12 +58,15 @@ export async function readMemberCache() {
 
 // Non-fatal on failure — a caching layer should never be able to break the
 // page it's trying to speed up.
-export async function writeMemberCache(records) {
+// `extra` carries { snapId, builtAt } when the records came from the daily
+// member snapshot (memberSnapshotClient.js), so the next visit can skip
+// re-downloading the same snapshot.
+export async function writeMemberCache(records, extra = {}) {
   try {
     const db = await openDb();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite");
-      tx.objectStore(STORE_NAME).put({ records, savedAt: Date.now() }, CACHE_KEY);
+      tx.objectStore(STORE_NAME).put({ ...extra, records, savedAt: Date.now() }, CACHE_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

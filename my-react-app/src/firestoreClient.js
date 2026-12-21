@@ -132,7 +132,9 @@ export const Timestamp = {
 
 // ---- Snapshot shaping ----
 
-function reviveTimestamps(value) {
+// Exported for the member snapshot loader (src/utils/memberSnapshotClient.js),
+// whose records arrive in the same marshalled form as getDocs results.
+export function reviveTimestamps(value) {
   if (value === null || value === undefined) return value;
   if (Array.isArray(value)) return value.map(reviveTimestamps);
   if (typeof value === "object") {

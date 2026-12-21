@@ -1,4 +1,5 @@
 import clientsJoined from "./_lib/handlers/clients-joined.js";
+import memberSnapshot from "./_lib/handlers/member-snapshot.js";
 
 const HR_EMPLOYEES_API_URL = "https://hr.briskolive.com/api/external/employees";
 
@@ -6,6 +7,8 @@ const HR_EMPLOYEES_API_URL = "https://hr.briskolive.com/api/external/employees";
 // — Vercel Hobby allows at most 12 functions per deployment.
 export default async function handler(req, res) {
   if (req.query?.action === "clients-joined") return clientsJoined(req, res);
+  // Also /api/member-snapshot and /api/build-member-snapshot (see memberSnapshot.js).
+  if (req.query?.action === "member-snapshot" || req.query?.action === "build-member-snapshot") return memberSnapshot(req, res);
 
   if (req.method !== "GET") {
     res.setHeader("Allow", "GET");

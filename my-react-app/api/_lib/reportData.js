@@ -1,3 +1,5 @@
+import { loadAllMembersFromSnapshot } from "./memberSnapshot.js";
+
 // Projects run by TCS are shown/filtered elsewhere (RequirementsPage) as
 // "Temp Staffing" rather than "Project" — same company match used here.
 const TCS_TEMP_STAFFING_COMPANY = "Tata Consultancy Services Pvt Ltd";
@@ -103,9 +105,26 @@ function hasMemberName(data) {
 
 // One scan of users: the ids of members who have a name, plus each one's entry
 // date. Every member count in the report is limited to these ids.
+// Uses the daily member snapshot plus changes since (a handful of reads, and
+// the same member set the dashboard shows); falls back to a full users scan
+// (~18,700 reads) only when there is no snapshot from the last 36 hours.
 async function loadNamedMembers(db) {
-  const snapshot = await db.collection("users").select(...ENTRY_DATE_FIELDS, ...NAME_FIELDS).get();
   const entryDates = new Map(); // id -> entry Date (or null)
+  try {
+    const fromSnapshot = await loadAllMembersFromSnapshot(db);
+    if (fromSnapshot) {
+      for (const [id, data] of fromSnapshot.members) {
+        if (!hasMemberName(data)) continue;
+        entryDates.set(id, parseLooseDate(firstPresentValue(data, ENTRY_DATE_FIELDS)));
+      }
+      return entryDates;
+    }
+  } catch (error) {
+    console.error("report: member snapshot unavailable, scanning users instead:", error);
+    entryDates.clear();
+  }
+
+  const snapshot = await db.collection("users").select(...ENTRY_DATE_FIELDS, ...NAME_FIELDS).get();
   snapshot.forEach((doc) => {
     const data = doc.data();
     if (!hasMemberName(data)) return;
