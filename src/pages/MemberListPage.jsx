@@ -25,7 +25,28 @@ import useMemberFilters, { MEMBER_GROUP_BY_OPTIONS, getGroupLabels, SUPPORTING_D
 import FavoritesMenu from "../components/FavoritesMenu";
 import useTableSort, { sortRows, sortHeaderProps } from "../hooks/useTableSort";
 import SortArrow from "../components/SortArrow";
-import { multiGroupLabels, groupByLabel, nestGroups } from '../utils/multiGroup';
+import { multiGroupLabels, groupByLabel, nestGroups, splitGroupBy, LABEL_SEP } from '../utils/multiGroup';
+import { EQUIVALENT_RANKS } from "../utils/equivalentRank";
+
+// Group headings sort A–Z, except Equivalent Rank (senior to junior); "Unspecified" last.
+const EQUIVALENT_RANK_ORDER = new Map(EQUIVALENT_RANKS.map((level, index) => [level, index]));
+const compareGroupLabels = (groupBy) => {
+  const keys = splitGroupBy(groupBy);
+  return (a, b) => {
+    const as = a.split(LABEL_SEP);
+    const bs = b.split(LABEL_SEP);
+    for (let i = 0; i < Math.max(as.length, bs.length); i += 1) {
+      const x = as[i] ?? "";
+      const y = bs[i] ?? "";
+      if (x === y) continue;
+      if (x === "Unspecified") return 1;
+      if (y === "Unspecified") return -1;
+      if (keys[i] === "Equivalent Rank") return (EQUIVALENT_RANK_ORDER.get(x) ?? 999) - (EQUIVALENT_RANK_ORDER.get(y) ?? 999);
+      return x.localeCompare(y);
+    }
+    return 0;
+  };
+};
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
 import { loadFirestoreEngagement, loadTrackerEngagement } from '../utils/memberEngagement';
 
@@ -590,7 +611,8 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         groups.get(label).push(member);
       }
     }
-    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+    const compare = compareGroupLabels(groupBy);
+    return Array.from(groups.entries()).sort((a, b) => compare(a[0], b[0]));
   }, [groupBy, sortedMembers, filterOptions]);
 
   const groupedFlatItems = useMemo(() => {

@@ -23,6 +23,7 @@ import {
   parseMemberDate,
 } from "../utils/memberFields";
 import { EMPTY_REQUIREMENT_DATA, loadRequirementApplicants } from "../utils/requirementApplicants";
+import { EQUIVALENT_RANKS, getEquivalentRank } from "../utils/equivalentRank";
 import { EMPTY_CLIENTS_JOINED, loadClientsJoined, joinedProjectsFor, clientsFor, clientWorkRatingsFor } from "../utils/clientsJoined";
 import { groupByLabel } from '../utils/multiGroup';
 
@@ -140,6 +141,7 @@ export const MEMBER_GROUP_BY_OPTIONS = [
   { key: "Category", label: "Category" },
   { key: "Service", label: "Service" },
   { key: "Rank", label: "Rank" },
+  { key: "Equivalent Rank", label: "Equivalent Rank" },
   { key: "Level", label: "Level" },
   { key: "Trade", label: "Trade" },
   { key: "City", label: "City" },
@@ -186,6 +188,7 @@ export const getGroupLabels = (member, groupByKey, experienceBuckets) => {
     const raw = member[scalarField];
     return [raw && String(raw).trim() ? String(raw).trim() : "Unspecified"];
   }
+  if (groupByKey === "Equivalent Rank") return [member.__equivalentRank || "Unspecified"];
   if (groupByKey === "Tags") {
     return member.__skills && member.__skills.length ? member.__skills : ["Unspecified"];
   }
@@ -267,6 +270,7 @@ export default function useMemberFilters(members) {
     Category: [],
     Service: [],
     Rank: [],
+    "Equivalent Rank": [],
     Level: [],
     Trade: [],
     City: [],
@@ -413,6 +417,7 @@ export default function useMemberFilters(members) {
       const category = member.category || getMemberCategory(member);
       const service = member.service || getMemberService(member);
       const rank = member.rank || getMemberRank(member);
+      const equivalentRank = getEquivalentRank(rank, service);
       const state = member.state || getMemberState(member);
       const city = member.city || getMemberCity(member);
       const education = member.education || getMemberEducation(member);
@@ -435,6 +440,8 @@ export default function useMemberFilters(members) {
         __categoryLower: String(category || "").toLowerCase(),
         __serviceLower: String(service || "").toLowerCase(),
         __rankLower: String(rank || "").toLowerCase(),
+        __equivalentRankLower: equivalentRank.toLowerCase(),
+        __equivalentRank: equivalentRank,
         __stateLower: String(state || "").toLowerCase(),
         __cityLower: String(city || "").toLowerCase(),
         __educationLower: String(education || "").toLowerCase(),
@@ -483,6 +490,7 @@ export default function useMemberFilters(members) {
     const categorySet = new Set();
     const serviceSet = new Set();
     const rankSet = new Set();
+    const equivalentRankSet = new Set();
     const levelSet = new Set();
     const tradeSet = new Set();
     const citySet = new Set();
@@ -502,6 +510,7 @@ export default function useMemberFilters(members) {
       if (member.category) categorySet.add(String(member.category).trim());
       if (member.service)      serviceSet.add(String(member.service).trim());
       if (member.rank)         rankSet.add(String(member.rank).trim());
+      if (member.__equivalentRank) equivalentRankSet.add(member.__equivalentRank);
       if (member.level)        levelSet.add(String(member.level).trim());
       if (member.trade)        tradeSet.add(String(member.trade).trim());
       if (member.city)         citySet.add(String(member.city).trim());
@@ -546,6 +555,8 @@ export default function useMemberFilters(members) {
       Category:         toSorted(categorySet),
       Service:          toSorted(serviceSet),
       Rank:             toSorted(rankSet),
+      // Senior to junior (not alphabetical), only levels some member has.
+      "Equivalent Rank": EQUIVALENT_RANKS.filter((level) => equivalentRankSet.has(level)),
       Level:            toSorted(levelSet),
       Trade:            toSorted(tradeSet),
       City:             toSorted(citySet),
@@ -591,6 +602,7 @@ export default function useMemberFilters(members) {
         Category: [],
         Service: [],
         Rank: [],
+        "Equivalent Rank": [],
         Level: [],
         Trade: [],
         City: [],
@@ -782,6 +794,14 @@ export default function useMemberFilters(members) {
           continue;
         }
 
+        if (key === "Equivalent Rank") {
+          if (!values.includes(member.__equivalentRankLower)) {
+            matchesSidebar = false;
+            break;
+          }
+          continue;
+        }
+
         if (key === "Client") {
           if (!values.some((v) => member.__clientsLower.includes(v))) {
             matchesSidebar = false;
@@ -857,6 +877,7 @@ export default function useMemberFilters(members) {
     "Category",
     "Service",
     "Rank",
+    "Equivalent Rank",
     "Level",
     "Trade",
     "State",
