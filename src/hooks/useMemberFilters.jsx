@@ -25,6 +25,8 @@ import {
 import { EMPTY_REQUIREMENT_DATA, loadRequirementApplicants } from "../utils/requirementApplicants";
 import { EQUIVALENT_RANKS, getEquivalentRank } from "../utils/equivalentRank";
 import { EMPTY_CLIENTS_JOINED, loadClientsJoined, joinedProjectsFor, clientsFor, clientWorkRatingsFor } from "../utils/clientsJoined";
+import { EMPTY_RECRUITMENT_JOINED, buildRecruitmentJoined, matchesRecruitmentJoined } from "../utils/recruitmentJoined";
+import { watchTrackerRecords } from "../utils/trackerCache";
 import { groupByLabel } from '../utils/multiGroup';
 
 // "Rating" dropdown: the same rating as the list column (Blacklisted, else the
@@ -264,6 +266,7 @@ export default function useMemberFilters(members) {
   const [blacklistedIds, setBlacklistedIds] = useState(() => new Set());
   const [requirementData, setRequirementData] = useState(EMPTY_REQUIREMENT_DATA);
   const [clientsJoined, setClientsJoined] = useState(EMPTY_CLIENTS_JOINED);
+  const [recruitmentJoined, setRecruitmentJoined] = useState(EMPTY_RECRUITMENT_JOINED);
 
   const [sidebarFilters, setSidebarFilters] = useState(() => ({
     Gender: [],
@@ -278,6 +281,8 @@ export default function useMemberFilters(members) {
     Education: [],
     Project: [],
     Client: [],
+    "Recruitment Client": [],
+    "Recruitment Profile": [],
     Requirement: [],
     Status: "All",
     "Placement Status": "All",
@@ -403,6 +408,22 @@ export default function useMemberFilters(members) {
       .catch((error) => console.error("Error loading clients joined:", error));
     return () => { cancelled = true; };
   }, []);
+
+  // "Recruitment Client" / "Recruitment Profile" filters: members marked Joined
+  // in the recruitment tracker (utils/recruitmentJoined.js). Slow feed (~40s
+  // the first time; later visits show the saved copy at once and refresh it in
+  // the background), so the sections say so until it arrives.
+  useEffect(
+    () =>
+      watchTrackerRecords(
+        (records) => setRecruitmentJoined(buildRecruitmentJoined(records)),
+        (error) => {
+          console.error("Error loading recruitment joined members:", error);
+          setRecruitmentJoined({ ...EMPTY_RECRUITMENT_JOINED, status: "failed" });
+        }
+      ),
+    []
+  );
 
   const memberIndex = useMemo(() => {
     // `member` is already normalized once in App.jsx's Layout (normalizeMemberRecord),
@@ -564,6 +585,8 @@ export default function useMemberFilters(members) {
       Education:        toSorted(educationSet),
       Project:          toSorted(projectSet),
       Client:           clientsJoined.clientNames,
+      "Recruitment Client":  recruitmentJoined.clientNames,
+      "Recruitment Profile": recruitmentJoined.profileNames,
       Requirement:      requirementData.labels,
       Status:           toSorted(statusSet),
       Tags:             Array.from(skillsSet).sort((a, b) => a.localeCompare(b)),
@@ -575,7 +598,7 @@ export default function useMemberFilters(members) {
       "Is Tagged?":     ["Yes", "No"],
       "Regional Partner": ["Active", "Inactive"],
     };
-  }, [memberIndex, requirementData, clientsJoined]);
+  }, [memberIndex, requirementData, clientsJoined, recruitmentJoined]);
 
   const ageBounds = useMemo(() => {
     const ages = memberIndex.map((member) => member.age_years).filter((age) => Number.isFinite(age));
@@ -610,6 +633,8 @@ export default function useMemberFilters(members) {
         Education: [],
         Project: [],
         Client: [],
+        "Recruitment Client": [],
+        "Recruitment Profile": [],
         Requirement: [],
         Status: "All",
         "Placement Status": "All",
@@ -810,6 +835,15 @@ export default function useMemberFilters(members) {
           continue;
         }
 
+        if (key === "Recruitment Client" || key === "Recruitment Profile") {
+          const field = key === "Recruitment Client" ? "clients" : "profiles";
+          if (!matchesRecruitmentJoined({ id: member.id, phone_number: member.__phoneLower }, field, values, recruitmentJoined)) {
+            matchesSidebar = false;
+            break;
+          }
+          continue;
+        }
+
         if (key === "Project") {
           if (!values.some((v) => member.__projectsLower.includes(v))) {
             matchesSidebar = false;
@@ -853,7 +887,7 @@ export default function useMemberFilters(members) {
     });
 
     return list;
-  }, [memberIndex, debouncedSearchTerm, filterPlaced, sidebarFilters, requirementData, retirementStatus, ageRange, ageBounds.min, ageBounds.max]);
+  }, [memberIndex, debouncedSearchTerm, filterPlaced, sidebarFilters, requirementData, recruitmentJoined, retirementStatus, ageRange, ageBounds.min, ageBounds.max]);
 
   const filteredMembers = useMemo(() => {
     const fromBoundaryMs = parseDateBoundary(registrationDateFrom, false)?.getTime() ?? null;
@@ -885,6 +919,8 @@ export default function useMemberFilters(members) {
     "Education",
     "Project",
     "Client",
+    "Recruitment Client",
+    "Recruitment Profile",
     "Requirement",
     "Tags",
     "BO Tags",
@@ -995,6 +1031,10 @@ export default function useMemberFilters(members) {
   // The full field-by-field filter panel, embedded as the Filters dropdown's
   // collapsible "Advanced Filters" section instead of living in its own
   // block below the header.
+  const recruitmentEmptyText = {
+    loading: "Loading recruitment data…",
+    failed: "Couldn't load recruitment data. Refresh to try again.",
+  }[recruitmentJoined.status];
   const advancedFiltersPanel = (
     <>
       <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "10px" }}>
@@ -1023,6 +1063,7 @@ export default function useMemberFilters(members) {
               key: filterKey,
               label: filterKey,
               options: filterOptions[filterKey] || [],
+              emptyText: filterKey.startsWith("Recruitment ") ? recruitmentEmptyText : undefined,
               selected: sidebarFilters[filterKey] || [],
               onChange: (next) => handleFilterChange(filterKey, next),
             })),

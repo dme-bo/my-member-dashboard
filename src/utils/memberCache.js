@@ -36,42 +36,48 @@ function openDb() {
   });
 }
 
-// Returns { records, savedAt, snapId?, builtAt? } or null — never throws, so a blocked/disabled/
+// Returns the value stored under `key`, or null — never throws, so a blocked/disabled/
 // unavailable IndexedDB (private browsing, storage disabled, etc.) just means
 // "no cache", falling back to the normal network fetch.
-export async function readMemberCache() {
+export async function readSnapshot(key) {
   try {
     const db = await openDb();
     const result = await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readonly");
-      const req = tx.objectStore(STORE_NAME).get(CACHE_KEY);
+      const req = tx.objectStore(STORE_NAME).get(key);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
     });
     db.close();
     return result;
   } catch (error) {
-    console.warn("Member cache read failed (continuing without cache):", error);
+    console.warn("Browser cache read failed (continuing without cache):", error);
     return null;
   }
 }
 
 // Non-fatal on failure — a caching layer should never be able to break the
 // page it's trying to speed up.
-// `extra` carries { snapId, builtAt } when the records came from the daily
-// member snapshot (memberSnapshotClient.js), so the next visit can skip
-// re-downloading the same snapshot.
-export async function writeMemberCache(records, extra = {}) {
+export async function writeSnapshot(key, value) {
   try {
     const db = await openDb();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite");
-      tx.objectStore(STORE_NAME).put({ ...extra, records, savedAt: Date.now() }, CACHE_KEY);
+      tx.objectStore(STORE_NAME).put(value, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
     db.close();
   } catch (error) {
-    console.warn("Member cache write failed (non-fatal):", error);
+    console.warn("Browser cache write failed (non-fatal):", error);
   }
 }
+
+// Returns { records, savedAt, snapId?, builtAt? } or null.
+export const readMemberCache = () => readSnapshot(CACHE_KEY);
+
+// `extra` carries { snapId, builtAt } when the records came from the daily
+// member snapshot (memberSnapshotClient.js), so the next visit can skip
+// re-downloading the same snapshot.
+export const writeMemberCache = (records, extra = {}) =>
+  writeSnapshot(CACHE_KEY, { ...extra, records, savedAt: Date.now() });

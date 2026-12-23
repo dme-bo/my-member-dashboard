@@ -25,7 +25,7 @@ function ChevronIcon({ open }) {
   );
 }
 
-function AccordionSection({ label, options, selected, onChange, defaultOpen }) {
+function AccordionSection({ label, options, selected, onChange, defaultOpen, emptyText = "No options" }) {
   const [open, setOpen] = useState(!!defaultOpen);
   const [search, setSearch] = useState("");
   const showSearch = options.length > SEARCH_MIN_OPTIONS;
@@ -123,7 +123,7 @@ function AccordionSection({ label, options, selected, onChange, defaultOpen }) {
             </div>
           )}
           {options.length === 0 ? (
-            <div style={{ padding: "6px 12px", fontSize: "12.5px", color: "#94a3b8", fontStyle: "italic" }}>No options</div>
+            <div style={{ padding: "6px 12px", fontSize: "12.5px", color: "#94a3b8", fontStyle: "italic" }}>{emptyText}</div>
           ) : visibleOptions.length === 0 ? (
             <div style={{ padding: "6px 12px 6px 22px", fontSize: "12.5px", color: "#94a3b8", fontStyle: "italic" }}>No matches for "{search.trim()}"</div>
           ) : (

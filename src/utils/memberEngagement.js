@@ -8,12 +8,14 @@
 //     workshop's app attendance list and not hand-marked Absent.
 //   - Allocations: CV allocated to a requirement (allocations.userId).
 //   - Jobs shortlisted / placed: the external recruitment tracker's
-//     finalStatus. That feed takes ~40s, so it is loaded separately and the
-//     summary fills those numbers in when it arrives.
-// Only data linked by member id is counted (no phone matching of legacy forms).
+//     finalStatus. That feed takes ~40s, so it is loaded separately (saved copy
+//     first, see trackerCache.js) and the summary fills those numbers in.
+// Only data linked by member id is counted (no phone matching of legacy forms),
+// except placed: about half of the tracker's joined records have no userId, so
+// those are matched by mobile number (placedPhones).
 import { collection, collectionGroup, db, getDocs, query, select } from "../firestoreClient";
 import { loadRequirementApplicants } from "./requirementApplicants";
-import { loadCandidateStatusRecords } from "./applicationCache";
+import { phoneKey } from "./clientsJoined";
 
 // Recruitment tracker final statuses — keep in step with MemberDetailModal.
 export const SHORTLISTED_OR_LATER = new Set(["shortlisted", "selected", "ol received", "ol accepted", "ol not received", "joined", "not joined", "left"]);
@@ -140,19 +142,22 @@ async function fetchFirestoreEngagement() {
   return { jobs, projects, tcs, workshops, workshopsApplied, allocated, applications };
 }
 
-async function fetchTrackerEngagement() {
-  // Shared with the Recruitment page so the slow tracker feed is fetched once.
-  const records = await loadCandidateStatusRecords();
+// `records` come from watchTrackerRecords (trackerCache.js).
+export function buildTrackerEngagement(records) {
   const shortlisted = new Set();
   const placed = new Set();
+  const placedPhones = new Set(); // last 10 digits, for joined records without a userId
   records.forEach((record) => {
-    if (!record?.userId) return;
-    const status = String(record.finalStatus || "").trim().toLowerCase();
+    const status = String(record?.finalStatus || "").trim().toLowerCase();
+    if (!record?.userId) {
+      const phone = phoneKey(record?.mobileNumber);
+      if (phone && JOINED_STATUSES.has(status)) placedPhones.add(phone);
+      return;
+    }
     if (SHORTLISTED_OR_LATER.has(status)) shortlisted.add(record.userId);
     if (JOINED_STATUSES.has(status)) placed.add(record.userId);
   });
-  return { shortlisted, placed };
+  return { shortlisted, placed, placedPhones };
 }
 
 export const loadFirestoreEngagement = cached(fetchFirestoreEngagement);
-export const loadTrackerEngagement = cached(fetchTrackerEngagement);

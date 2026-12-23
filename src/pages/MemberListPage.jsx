@@ -48,7 +48,9 @@ const compareGroupLabels = (groupBy) => {
   };
 };
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
-import { loadFirestoreEngagement, loadTrackerEngagement } from '../utils/memberEngagement';
+import { loadFirestoreEngagement, buildTrackerEngagement } from '../utils/memberEngagement';
+import { watchTrackerRecords } from '../utils/trackerCache';
+import { phoneKey } from '../utils/clientsJoined';
 
 
 // ─── Module-level cache for this page's supporting fetches ───────────────────
@@ -528,7 +530,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
 
   // Engagement summary under the title, for the members matching the filters.
   // Firestore counts load first; the recruitment tracker (shortlisted /
-  // placed) takes ~40s and fills in after. Clicking a count narrows the list
+  // placed) shows its saved copy at once and refreshes after (~40s feed). Clicking a count narrows the list
   // to those members (engagementFilter); clicking it again clears it.
   const [engagementFilter, setEngagementFilter] = useState(null);
   const [engagement, setEngagement] = useState(null);
@@ -538,13 +540,14 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     loadFirestoreEngagement()
       .then((data) => { if (!cancelled) setEngagement(data); })
       .catch((error) => console.error("Error loading member engagement:", error));
-    loadTrackerEngagement()
-      .then((data) => { if (!cancelled) setTrackerEngagement(data); })
-      .catch((error) => {
+    const stopTracker = watchTrackerRecords(
+      (records) => setTrackerEngagement(buildTrackerEngagement(records)),
+      (error) => {
         console.error("Error loading recruitment tracker engagement:", error);
-        if (!cancelled) setTrackerEngagement(false);
-      });
-    return () => { cancelled = true; };
+        setTrackerEngagement(false);
+      }
+    );
+    return () => { cancelled = true; stopTracker(); };
   }, []);
 
   // member -> which engagement buckets it falls in.
@@ -556,14 +559,15 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
       const id = member.id;
       const tracker = trackerEngagement || null;
       const hasTag = (name) => Array.isArray(member.tags) && member.tags.some((tag) => String(tag).trim().toLowerCase() === name);
+      const placed = !!tracker && (tracker.placed.has(id) || tracker.placedPhones.has(phoneKey(member.phone_number)));
       const flags = {
         jobs: engagement.jobs.has(id),
         tcs: engagement.tcs.has(id) || hasTag("tcs"),
         projects: engagement.projects.has(id) || hasTag("projects"),
         workshops: engagement.workshops.has(id),
         workshopsApplied: engagement.workshopsApplied.has(id),
-        shortlisted: !!tracker?.shortlisted.has(id),
-        placed: !!tracker?.placed.has(id),
+        shortlisted: placed || !!tracker?.shortlisted.has(id), // placed members were shortlisted too
+        placed,
       };
       flags.engaged = flags.jobs || flags.tcs || flags.projects || flags.workshops || flags.shortlisted || flags.placed || engagement.allocated.has(id);
       return flags;
