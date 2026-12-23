@@ -113,18 +113,6 @@ const GROUP_HEADER_HEIGHT = 40;
 const KANBAN_CARD_ROW_HEIGHT = 212;
 const KANBAN_CARD_MIN_WIDTH = 240;
 
-// Clickable engagement count in the header (filters the list to those members).
-const engagementChipStyle = (active, clickable) => ({
-  border: "none",
-  borderRadius: "999px",
-  padding: "2px 8px",
-  fontSize: "13px",
-  fontFamily: "inherit",
-  background: active ? "#c2d45e" : "transparent",
-  color: active ? "#111827" : "#475569",
-  cursor: clickable || active ? "pointer" : "default",
-});
-
 const cellStyle = {
   padding: "0 10px",
   fontSize: "13px",
@@ -1027,6 +1015,40 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         border-color: #c2d45e;
         box-shadow: 0 0 0 3px rgba(194, 212, 94, 0.12);
       }
+      /* Clickable engagement count in the header (filters the list to those members). */
+      .engagement-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 10px;
+        border: 1px solid #cbd5e1;
+        border-radius: 999px;
+        background: #fff;
+        color: #334155;
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 1.4;
+        cursor: pointer;
+        transition: background 0.15s, border-color 0.15s;
+      }
+      .engagement-chip strong { color: #111827; }
+      .engagement-chip:hover:not(:disabled) {
+        background: #f4f7e1;
+        border-color: #a9bb45;
+      }
+      .engagement-chip[aria-pressed="true"],
+      .engagement-chip[aria-pressed="true"]:hover:not(:disabled) {
+        background: #c2d45e;
+        border-color: #a9bb45;
+        color: #111827;
+      }
+      .engagement-chip:disabled {
+        background: #f8fafc;
+        border-color: #e2e8f0;
+        color: #64748b;
+        cursor: default;
+      }
+      .engagement-chip:disabled strong { color: inherit; }
       #member-date-range-portal {
         position: relative;
         z-index: 10200;
@@ -1044,15 +1066,16 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
           <div style={{ display: "flex", alignItems: "baseline", gap: "12px" }}>
             <h1 style={{ margin: 0, fontSize: "28px", fontWeight: 600, color: "#111827", letterSpacing: "-0.01em" }}>Members Master List</h1>
             <span style={{ fontSize: "14px", color: "#64748b", fontWeight: 400 }}>
-              {baseSortedMembers.length.toLocaleString()} Members;{" "}
+              {baseSortedMembers.length.toLocaleString()} Members{" "}
               <button
                 type="button"
                 disabled={!engagementSummary}
                 onClick={() => setEngagementFilter((current) => (current === "engaged" ? null : "engaged"))}
                 title={engagementFilter === "engaged" ? "Show all members" : "Show engaged members"}
-                style={engagementChipStyle(engagementFilter === "engaged", !!engagementSummary)}
+                className="engagement-chip"
+                aria-pressed={engagementFilter === "engaged"}
               >
-                {(engagementSummary?.engaged || 0).toLocaleString()} Engaged
+                <strong>{(engagementSummary?.engaged || 0).toLocaleString()}</strong> Engaged
               </button>
             </span>
           </div>
@@ -1063,7 +1086,7 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
         </div>
 
         {/* Engagement breakdown — Sourcing / P2P have no data source yet, so they read 0 */}
-        <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 4px", fontSize: "13px", color: "#475569", marginTop: "6px" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "8px" }}>
           {[
             ["TCS", "tcs", engagementSummary?.tcs],
             ["Projects", "projects", engagementSummary?.projects],
@@ -1074,22 +1097,21 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
             ["Workshops attended", "workshops", engagementSummary?.workshops],
             ["Sourcing", null, 0],
             ["P2P", null, 0],
-          ].map(([label, key, value], index, all) => {
+          ].map(([label, key, value]) => {
             const clickable = !!key && typeof value === "number" && value > 0;
             const active = !!key && engagementFilter === key;
             return (
-              <span key={label} style={{ display: "inline-flex", alignItems: "center" }}>
               <button
+                key={label}
                 type="button"
                 disabled={!clickable && !active}
                 onClick={() => setEngagementFilter((current) => (current === key ? null : key))}
                 title={active ? "Show all members" : clickable ? `Show members: ${label}` : undefined}
-                style={engagementChipStyle(active, clickable)}
+                className="engagement-chip"
+                aria-pressed={active}
               >
-                {label} <strong style={{ color: "#111827" }}>{(value || 0).toLocaleString()}</strong>
+                {label} <strong>{(value || 0).toLocaleString()}</strong>
               </button>
-              {index < all.length - 1 && <span aria-hidden="true">;</span>}
-              </span>
             );
           })}
         </div>
