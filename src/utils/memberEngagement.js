@@ -11,8 +11,8 @@
 //     finalStatus. That feed takes ~40s, so it is loaded separately (saved copy
 //     first, see trackerCache.js) and the summary fills those numbers in.
 // Only data linked by member id is counted (no phone matching of legacy forms),
-// except placed: about half of the tracker's joined records have no userId, so
-// those are matched by mobile number (placedPhones).
+// except shortlisted / placed: many tracker records have no userId, so those are
+// matched by mobile number (shortlistedPhones / placedPhones).
 import { collection, collectionGroup, db, getDocs, query, select } from "../firestoreClient";
 import { loadRequirementApplicants } from "./requirementApplicants";
 import { phoneKey } from "./clientsJoined";
@@ -146,18 +146,21 @@ async function fetchFirestoreEngagement() {
 export function buildTrackerEngagement(records) {
   const shortlisted = new Set();
   const placed = new Set();
-  const placedPhones = new Set(); // last 10 digits, for joined records without a userId
+  // last 10 digits, for records without a userId
+  const shortlistedPhones = new Set();
+  const placedPhones = new Set();
   records.forEach((record) => {
     const status = String(record?.finalStatus || "").trim().toLowerCase();
     if (!record?.userId) {
       const phone = phoneKey(record?.mobileNumber);
+      if (phone && SHORTLISTED_OR_LATER.has(status)) shortlistedPhones.add(phone);
       if (phone && JOINED_STATUSES.has(status)) placedPhones.add(phone);
       return;
     }
     if (SHORTLISTED_OR_LATER.has(status)) shortlisted.add(record.userId);
     if (JOINED_STATUSES.has(status)) placed.add(record.userId);
   });
-  return { shortlisted, placed, placedPhones };
+  return { shortlisted, placed, shortlistedPhones, placedPhones };
 }
 
 export const loadFirestoreEngagement = cached(fetchFirestoreEngagement);

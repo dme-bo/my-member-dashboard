@@ -18,7 +18,9 @@ import {
   where,
 } from "../firestoreClient";
 import { normalizeMemberRecord, getMemberName, getMemberPhone, getMemberEmail, getMemberCategory, parseMemberDate } from "../utils/memberFields";
-import { loadClientsJoined, clientWorkRatingsFor } from "../utils/clientsJoined";
+import { loadClientsJoined, clientWorkRatingsFor, phoneKey } from "../utils/clientsJoined";
+import { loadCandidateStatusRecords } from "../utils/applicationCache";
+import PlacementFeedbackModal from "./PlacementFeedbackModal";
 import RecordPager from "./RecordPager";
 import MemberSearchSelect from "./MemberSearchSelect";
 import SkeletonLoader from "./SkeletonLoader";
@@ -43,23 +45,6 @@ const getFinalStatusColors = (status) => {
 // along) and as placed/joined, for the BO Journey summary.
 const SHORTLISTED_OR_LATER = new Set(["shortlisted", "selected", "ol received", "ol accepted", "ol not received", "joined", "not joined", "left"]);
 const JOINED_STATUSES = new Set(["joined", "left"]); // "Left" = had joined, then left
-
-// The external recruitment tracker feed takes ~40s to download, so it is
-// fetched once and reused for 5 minutes across every member opened.
-const CANDIDATE_STATUS_TTL_MS = 5 * 60 * 1000;
-let candidateStatusCache = null; // { at, promise }
-const loadCandidateStatus = () => {
-  if (candidateStatusCache && Date.now() - candidateStatusCache.at < CANDIDATE_STATUS_TTL_MS) return candidateStatusCache.promise;
-  const promise = fetch("/api/candidate-status")
-    .then((response) => {
-      if (!response.ok) throw new Error(`candidate-status ${response.status}`);
-      return response.json();
-    })
-    .then((body) => body?.candidates || []);
-  candidateStatusCache = { at: Date.now(), promise };
-  promise.catch(() => { candidateStatusCache = null; }); // retry next time after a failure
-  return promise;
-};
 
 const REFERRER_TYPES = { member: "bo_member", employee: "bo_employee" };
 
@@ -133,6 +118,9 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
   const [memberAllocations, setMemberAllocations] = useState([]);
   const [allocationsLoading, setAllocationsLoading] = useState(false);
   const [trackerLoading, setTrackerLoading] = useState(false);
+  // placed member's feedback per tracker application (users/{id}/placement_feedback)
+  const [placementFeedback, setPlacementFeedback] = useState(() => new Map());
+  const [feedbackPlacement, setFeedbackPlacement] = useState(null); // placement whose form is open
   const [jobApplicationStatus, setJobApplicationStatus] = useState({ byJobId: new Map(), fallback: null, records: [] });
 
   // BO employees — used to populate the "Logged By" / "Rated By" dropdowns
@@ -592,13 +580,14 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
   // either a jobsmaster or a projectsmaster doc, so both are checked) plus each
   // applied job's live stage/status from the same external recruitment tracker
   // RecruitmentPage uses, matched by (userId, jobId) with a userId-only fallback.
+  // Tracker records without a userId are matched by mobile number.
   useEffect(() => {
     if (activeTab !== "bojourney" || !userId) return;
 
     const loadAllocationsAndStatus = async () => {
       setAllocationsLoading(true);
       setTrackerLoading(true);
-      const trackerPromise = loadCandidateStatus().catch((error) => {
+      const trackerPromise = loadCandidateStatusRecords().catch((error) => {
         console.error("Error fetching external candidate status:", error);
         return null;
       });
@@ -652,7 +641,10 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
         let fallback = null;
         let records = [];
         if (candidates) {
-          records = candidates.filter((record) => record?.userId === userId);
+          const memberPhone = phoneKey(phoneNumber);
+          records = candidates.filter((record) =>
+            record?.userId ? record.userId === userId : memberPhone && phoneKey(record?.mobileNumber) === memberPhone
+          );
           records.forEach((record) => {
             if (record.jobId) byJobId.set(record.jobId, record);
             else fallback = fallback || record;
@@ -681,7 +673,10 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
             })().catch(() => {})
           )
         );
-        records = records.map((record) => ({ ...record, ...(requirementInfo.get(record.jobId) || {}) }));
+        records = records.map((record) => ({
+          ...record,
+          ...(requirementInfo.get(record.jobId) || { title: record.profileName, company: record.clientName }),
+        }));
         setJobApplicationStatus({ byJobId, fallback, records });
       } catch (error) {
         console.error("Error loading BO journey tracker status:", error);
@@ -691,6 +686,17 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
     };
 
     loadAllocationsAndStatus();
+  }, [activeTab, userId, phoneNumber]);
+
+  useEffect(() => {
+    if (activeTab !== "bojourney" || !userId) return undefined;
+    let cancelled = false;
+    getDocs(collection(db, "users", userId, "placement_feedback"))
+      .then((snapshot) => {
+        if (!cancelled) setPlacementFeedback(new Map(snapshot.docs.map((d) => [d.id, { id: d.id, ...d.data() }])));
+      })
+      .catch((error) => console.error("Error loading placement feedback:", error));
+    return () => { cancelled = true; };
   }, [activeTab, userId]);
 
   // Seed the rating form as soon as the Rating tab is opened
@@ -1370,6 +1376,33 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
       <div style={{ padding: 0, borderBottom: "none" }}>{record.finalStatus && statusPill(record.finalStatus, getFinalStatusColors(record.finalStatus))}</div>
     </div>
   );
+  // Placed / Joined: what they joined as, where, and their feedback on it.
+  const placementRow = (record, index) => {
+    const feedback = placementFeedback.get(record.applicationId);
+    const role = record.profileName || record.title || "";
+    const company = record.clientName || record.company || "";
+    return (
+      <div key={record.applicationId || index} style={{ ...journeyItemStyle, alignItems: "center" }}>
+        <div style={{ padding: 0, borderBottom: "none" }}>
+          <div style={{ fontWeight: 600, color: "#1f2937" }}>{company || "Company not given in the tracker"}</div>
+          <div style={{ fontSize: "12.5px", color: "#475569" }}>{role || "—"}</div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", padding: 0, borderBottom: "none" }}>
+          {feedback && statusPill(feedback.overallRating ? `★ ${feedback.overallRating} feedback` : "Feedback added", { backgroundColor: "#fef3c7", color: "#92400e" })}
+          {record.finalStatus && statusPill(record.finalStatus, getFinalStatusColors(record.finalStatus))}
+          {record.applicationId && (
+            <button
+              type="button"
+              onClick={() => setFeedbackPlacement({ applicationId: record.applicationId, company, role })}
+              style={{ border: "1px solid #8a9a2f", background: feedback ? "#fff" : "var(--primary)", color: feedback ? "#4a5a12" : "var(--on-primary)", borderRadius: "8px", padding: "5px 12px", fontSize: "12.5px", fontWeight: 600, cursor: "pointer" }}
+            >
+              {feedback ? "View / edit feedback" : "+ Add feedback"}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
   const allocationRow = (alloc) => (
     <div key={alloc.id} style={journeyItemStyle}>
       <div style={{ padding: 0, borderBottom: "none" }}>
@@ -1392,7 +1425,7 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
       { key: "jobs", label: "Job Applications", value: appliedJobs.length, color: "#0c4a6e", details: () => journeyList(appliedJobs, (a) => applicationRow(a, "#0c4a6e")) },
       { key: "shortlisted", label: "Shortlistings", value: shortlistedRecords.length, color: "#0c4a6e", wait: trackerLoading, details: () => journeyList(shortlistedRecords, trackerRow) },
       { key: "rejected", label: "Rejected", value: rejectedRecords.length, color: "#991b1b", wait: trackerLoading, details: () => journeyList(rejectedRecords, trackerRow) },
-      { key: "joined", label: "Placed / Joined", value: joinedRecords.length, color: "#0c4a6e", wait: trackerLoading, details: () => journeyList(joinedRecords, trackerRow) },
+      { key: "joined", label: "Placed / Joined", value: joinedRecords.length, color: "#0c4a6e", wait: trackerLoading, details: () => journeyList(joinedRecords, placementRow) },
     ],
     [
       { key: "projects", label: "Project Applications", value: appliedProjects.length, color: "#6b21a8", details: () => journeyList(appliedProjects, (a) => applicationRow(a, "#6b21a8")) },
@@ -1600,6 +1633,20 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
           </svg>
           <span style={{ fontWeight: "500" }}>{toast.message}</span>
         </div>
+      )}
+
+      {feedbackPlacement && (
+        <PlacementFeedbackModal
+          memberId={userId}
+          memberName={fullName}
+          placement={feedbackPlacement}
+          onClose={() => setFeedbackPlacement(null)}
+          onSaved={(saved) => {
+            setPlacementFeedback((current) => new Map(current).set(saved.id, saved));
+            setFeedbackPlacement(null);
+            showToast("Feedback saved.", "success");
+          }}
+        />
       )}
 
       {/* Modal */}

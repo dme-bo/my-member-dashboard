@@ -25,7 +25,7 @@ import {
 import { EMPTY_REQUIREMENT_DATA, loadRequirementApplicants } from "../utils/requirementApplicants";
 import { EQUIVALENT_RANKS, getEquivalentRank } from "../utils/equivalentRank";
 import { EMPTY_CLIENTS_JOINED, loadClientsJoined, joinedProjectsFor, clientsFor, clientWorkRatingsFor } from "../utils/clientsJoined";
-import { EMPTY_RECRUITMENT_JOINED, buildRecruitmentJoined, matchesRecruitmentJoined } from "../utils/recruitmentJoined";
+import { EMPTY_RECRUITMENT_JOINED, buildRecruitmentJoined, matchesRecruitmentJoined, matchesRecruitmentOutcome } from "../utils/recruitmentJoined";
 import { watchTrackerRecords } from "../utils/trackerCache";
 import { groupByLabel } from '../utils/multiGroup';
 
@@ -283,6 +283,8 @@ export default function useMemberFilters(members) {
     Client: [],
     "Recruitment Client": [],
     "Recruitment Profile": [],
+    "Recruitment Industry": [],
+    "Recruitment Function": [],
     Requirement: [],
     Status: "All",
     "Placement Status": "All",
@@ -409,8 +411,8 @@ export default function useMemberFilters(members) {
     return () => { cancelled = true; };
   }, []);
 
-  // "Recruitment Client" / "Recruitment Profile" filters: members marked Joined
-  // in the recruitment tracker (utils/recruitmentJoined.js). Slow feed (~40s
+  // "Recruitment …" filters: members marked Joined (client / profile) or
+  // shortlisted and later (industry / function) in the recruitment tracker (utils/recruitmentJoined.js). Slow feed (~40s
   // the first time; later visits show the saved copy at once and refresh it in
   // the background), so the sections say so until it arrives.
   useEffect(
@@ -587,6 +589,8 @@ export default function useMemberFilters(members) {
       Client:           clientsJoined.clientNames,
       "Recruitment Client":  recruitmentJoined.clientNames,
       "Recruitment Profile": recruitmentJoined.profileNames,
+      "Recruitment Industry": recruitmentJoined.industries,
+      "Recruitment Function": recruitmentJoined.functions,
       Requirement:      requirementData.labels,
       Status:           toSorted(statusSet),
       Tags:             Array.from(skillsSet).sort((a, b) => a.localeCompare(b)),
@@ -635,6 +639,8 @@ export default function useMemberFilters(members) {
         Client: [],
         "Recruitment Client": [],
         "Recruitment Profile": [],
+        "Recruitment Industry": [],
+        "Recruitment Function": [],
         Requirement: [],
         Status: "All",
         "Placement Status": "All",
@@ -723,6 +729,12 @@ export default function useMemberFilters(members) {
       key,
       Array.isArray(value) ? value.map((v) => String(v).toLowerCase()) : String(value).toLowerCase(),
     ]);
+
+    // Checked together: both must fit the same tracker record.
+    const recruitmentOutcome = {
+      industries: lowercasedSidebarFilters.find(([key]) => key === "Recruitment Industry")?.[1],
+      functions: lowercasedSidebarFilters.find(([key]) => key === "Recruitment Function")?.[1],
+    };
 
     for (const member of memberIndex) {
       if (searchTerm) {
@@ -835,6 +847,14 @@ export default function useMemberFilters(members) {
           continue;
         }
 
+        if (key === "Recruitment Industry" || key === "Recruitment Function") {
+          if (!matchesRecruitmentOutcome({ id: member.id, phone_number: member.__phoneLower }, recruitmentOutcome, recruitmentJoined)) {
+            matchesSidebar = false;
+            break;
+          }
+          continue;
+        }
+
         if (key === "Recruitment Client" || key === "Recruitment Profile") {
           const field = key === "Recruitment Client" ? "clients" : "profiles";
           if (!matchesRecruitmentJoined({ id: member.id, phone_number: member.__phoneLower }, field, values, recruitmentJoined)) {
@@ -921,6 +941,8 @@ export default function useMemberFilters(members) {
     "Client",
     "Recruitment Client",
     "Recruitment Profile",
+    "Recruitment Industry",
+    "Recruitment Function",
     "Requirement",
     "Tags",
     "BO Tags",
@@ -1165,6 +1187,7 @@ export default function useMemberFilters(members) {
     availableProjects: filterOptions.Project,
     ageBounds,
     sidebarFilters,
+    recruitmentJoined,
     retirementStatus,
   };
 }

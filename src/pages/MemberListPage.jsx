@@ -50,6 +50,7 @@ const compareGroupLabels = (groupBy) => {
 import useCollapsedGroups from '../hooks/useCollapsedGroups';
 import { loadFirestoreEngagement, buildTrackerEngagement } from '../utils/memberEngagement';
 import { watchTrackerRecords } from '../utils/trackerCache';
+import { matchesRecruitmentOutcome } from '../utils/recruitmentJoined';
 import { phoneKey } from '../utils/clientsJoined';
 
 
@@ -437,6 +438,8 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
     deleteFavorite,
     saveCurrentAsFavorite,
     clearFilters,
+    sidebarFilters,
+    recruitmentJoined,
   } = useMemberFilters(listedMembers);
 
 
@@ -554,25 +557,40 @@ export default function MemberListPage({ onMemberClick, memberRecords = [], memb
   // TCS = applied to a TCS project in the app, or tagged "TCS" (e.g. from the TCS manpower sheet).
   // Projects = applied to a project in the app, or tagged "Projects" (members whose
   // `projects` field was filled from project sheets / projectusersmaster).
+  // With a Recruitment Industry / Function filter on, "placed" means placed in
+  // that industry / function, not placed elsewhere and only shortlisted there.
+  const selectedIndustries = sidebarFilters["Recruitment Industry"];
+  const selectedFunctions = sidebarFilters["Recruitment Function"];
+  const placedOutcome = useMemo(() => {
+    const lower = (values) => (values || []).map((value) => value.toLowerCase());
+    const industries = lower(selectedIndustries);
+    const functions = lower(selectedFunctions);
+    return industries.length || functions.length ? { industries, functions, placedOnly: true } : null;
+  }, [selectedIndustries, selectedFunctions]);
+
   const engagementFlags = useCallback(
     (member) => {
       const id = member.id;
       const tracker = trackerEngagement || null;
       const hasTag = (name) => Array.isArray(member.tags) && member.tags.some((tag) => String(tag).trim().toLowerCase() === name);
-      const placed = !!tracker && (tracker.placed.has(id) || tracker.placedPhones.has(phoneKey(member.phone_number)));
+      const phone = phoneKey(member.phone_number);
+      const placed =
+        !!tracker &&
+        (tracker.placed.has(id) || tracker.placedPhones.has(phone)) &&
+        (!placedOutcome || matchesRecruitmentOutcome(member, placedOutcome, recruitmentJoined));
       const flags = {
         jobs: engagement.jobs.has(id),
         tcs: engagement.tcs.has(id) || hasTag("tcs"),
         projects: engagement.projects.has(id) || hasTag("projects"),
         workshops: engagement.workshops.has(id),
         workshopsApplied: engagement.workshopsApplied.has(id),
-        shortlisted: placed || !!tracker?.shortlisted.has(id), // placed members were shortlisted too
+        shortlisted: !!tracker && (tracker.shortlisted.has(id) || tracker.shortlistedPhones.has(phone)), // includes placed
         placed,
       };
       flags.engaged = flags.jobs || flags.tcs || flags.projects || flags.workshops || flags.shortlisted || flags.placed || engagement.allocated.has(id);
       return flags;
     },
-    [engagement, trackerEngagement]
+    [engagement, trackerEngagement, placedOutcome, recruitmentJoined]
   );
 
   const engagementSummary = useMemo(() => {
