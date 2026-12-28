@@ -16,6 +16,7 @@ import { parseMemberDate } from '../utils/memberFields';
 import { formatDateDDMMMYYYY } from '../utils/dateFormat';
 import { collection, db, getDocs } from '../firestoreClient';
 import { multiGroupLabels, groupByLabel } from '../utils/multiGroup';
+import { buildRankHierarchy } from '../utils/rankHierarchy';
 
 // Finance analytics are only needed once the Finance tab is opened.
 const FinanceAnalytics = lazy(() => import('../components/FinanceAnalytics'));
@@ -124,9 +125,10 @@ const CHART_DATALABELS_PLUGINS = [ChartDataLabels];
 
 const pctText = (value, total) => (total ? `${((value / total) * 100).toFixed(1)}%` : '0%');
 
-// Ranked horizontal bars with the count and the share of the total.
-function BarList({ entries, total, color }) {
-  const max = entries.length ? Math.max(...entries.map(([, value]) => value)) : 1;
+// Ranked horizontal bars with the count and the share of the total. Pass
+// `scaleMax` when several lists sit together and their bars should compare.
+function BarList({ entries, total, color, scaleMax }) {
+  const max = scaleMax || (entries.length ? Math.max(...entries.map(([, value]) => value)) : 1);
   return (
     <ul className="bo-bars">
       {entries.map(([label, value]) => (
@@ -155,6 +157,7 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
   const [loading, setLoading] = useState(membersLoading);
 
   const [showAllRanks, setShowAllRanks] = useState(false);
+  const [rankView, setRankView] = useState('count'); // 'count' | 'hierarchy'
   const [showAllRequirements, setShowAllRequirements] = useState(false);
   const [tcsCoordinatorOnly, setTcsCoordinatorOnly] = useState(false);
   const [tcsCoordinatorPhones, setTcsCoordinatorPhones] = useState(() => new Set());
@@ -482,6 +485,12 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
       avgExp,
     };
   }, [filteredMembers, loading]);
+
+  const rankHierarchy = useMemo(
+    () => (rankView === 'hierarchy' ? buildRankHierarchy(filteredMembers) : []),
+    [rankView, filteredMembers]
+  );
+  const rankHierarchyMax = Math.max(1, ...rankHierarchy.flatMap((group) => group.entries.map(([, count]) => count)));
 
   // react-google-charts treats any new `data` array reference as new data and
   // does a full SVG re-render of the India map, so this needs to be memoized
@@ -1403,6 +1412,10 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
         .bo-t-proj { background: #e6f4ea; color: #1e6b32; }
         .bo-chip { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border: 1px solid #d0d5dd; background: #fff; border-radius: 13px; font: inherit; font-size: 12px; color: #3c4047; cursor: pointer; }
         .bo-chip[aria-pressed="true"] { background: #c2d45e; border-color: #c2d45e; color: #243014; }
+        .bo-card-head .dashboard-view-toggle { margin-bottom: 0; }
+        .bo-card-head .dashboard-view-toggle button { padding: 5px 12px; font-size: 12px; }
+        .rank-hierarchy { max-height: 460px; overflow-y: auto; padding-right: 8px; display: flex; flex-direction: column; gap: 18px; }
+        .rank-hierarchy h3 { display: flex; justify-content: space-between; margin: 0 0 8px; padding-bottom: 5px; border-bottom: 1px solid #e3e7ed; font-size: 13px; font-weight: 600; color: #1d2127; }
         .bo-link { align-self: flex-start; padding: 0; border: 0; background: none; font: inherit; color: #5f6f14; font-size: 13px; cursor: pointer; }
         .bo-link:hover { color: #4a5a12; text-decoration: underline; }
         td.bo-num .bo-link { font-weight: 600; }
@@ -1622,15 +1635,48 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
               </section>
 
               <section className="bo-card" aria-labelledby="h-rank">
-                <h2 id="h-rank">{showAllRanks ? 'By rank (top 15)' : 'By rank (top 5)'}</h2>
-                <BarList
-                  entries={Object.entries(analytics.rankCounts).slice(0, showAllRanks ? 15 : 5)}
-                  total={analytics.rankTotal}
-                  color={BO_PRIMARY}
-                />
-                <button type="button" className="bo-link" onClick={() => setShowAllRanks((value) => !value)}>
-                  {showAllRanks ? 'Show fewer' : 'View all ranks →'}
-                </button>
+                <div className="bo-card-head">
+                  <h2 id="h-rank">
+                    {rankView === 'hierarchy' ? 'By rank (senior to junior)' : showAllRanks ? 'By rank (top 15)' : 'By rank (top 5)'}
+                  </h2>
+                  <div className="dashboard-view-toggle" role="group" aria-label="Arrange ranks by">
+                    {[
+                      { key: 'count', label: 'Count' },
+                      { key: 'hierarchy', label: 'Hierarchy' },
+                    ].map((option) => (
+                      <button
+                        key={option.key}
+                        type="button"
+                        aria-pressed={rankView === option.key}
+                        className={rankView === option.key ? 'active' : ''}
+                        onClick={() => setRankView(option.key)}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {rankView === 'hierarchy' ? (
+                  <div className="rank-hierarchy" role="region" aria-labelledby="h-rank" tabIndex={0}>
+                    {rankHierarchy.map((group) => (
+                      <div key={group.name}>
+                        <h3><span>{group.name}</span><span>{group.total.toLocaleString()}</span></h3>
+                        <BarList entries={group.entries} total={analytics.rankTotal} color={BO_PRIMARY} scaleMax={rankHierarchyMax} />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <>
+                    <BarList
+                      entries={Object.entries(analytics.rankCounts).slice(0, showAllRanks ? 15 : 5)}
+                      total={analytics.rankTotal}
+                      color={BO_PRIMARY}
+                    />
+                    <button type="button" className="bo-link" onClick={() => setShowAllRanks((value) => !value)}>
+                      {showAllRanks ? 'Show fewer' : 'View all ranks →'}
+                    </button>
+                  </>
+                )}
               </section>
             </div>
 

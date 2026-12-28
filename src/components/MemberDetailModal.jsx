@@ -1643,7 +1643,6 @@ export default function MemberDetailModal({ member, memberRecords = [], onClose,
           onClose={() => setFeedbackPlacement(null)}
           onSaved={(saved) => {
             setPlacementFeedback((current) => new Map(current).set(saved.id, saved));
-            setFeedbackPlacement(null);
             showToast("Feedback saved.", "success");
           }}
         />

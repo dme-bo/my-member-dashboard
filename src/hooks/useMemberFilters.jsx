@@ -24,6 +24,7 @@ import {
 } from "../utils/memberFields";
 import { EMPTY_REQUIREMENT_DATA, loadRequirementApplicants } from "../utils/requirementApplicants";
 import { EQUIVALENT_RANKS, getEquivalentRank } from "../utils/equivalentRank";
+import { getBranchLabel } from "../utils/branch";
 import { EMPTY_CLIENTS_JOINED, loadClientsJoined, joinedProjectsFor, clientsFor, clientWorkRatingsFor } from "../utils/clientsJoined";
 import { EMPTY_RECRUITMENT_JOINED, buildRecruitmentJoined, matchesRecruitmentJoined, matchesRecruitmentOutcome } from "../utils/recruitmentJoined";
 import { watchTrackerRecords } from "../utils/trackerCache";
@@ -142,6 +143,7 @@ export const MEMBER_GROUP_BY_OPTIONS = [
   { key: "Gender", label: "Gender" },
   { key: "Category", label: "Category" },
   { key: "Service", label: "Service" },
+  { key: "Branch", label: "Branch" },
   { key: "Rank", label: "Rank" },
   { key: "Equivalent Rank", label: "Equivalent Rank" },
   { key: "Level", label: "Level" },
@@ -190,6 +192,7 @@ export const getGroupLabels = (member, groupByKey, experienceBuckets) => {
     const raw = member[scalarField];
     return [raw && String(raw).trim() ? String(raw).trim() : "Unspecified"];
   }
+  if (groupByKey === "Branch") return [member.__branch || "Unspecified"];
   if (groupByKey === "Equivalent Rank") return [member.__equivalentRank || "Unspecified"];
   if (groupByKey === "Tags") {
     return member.__skills && member.__skills.length ? member.__skills : ["Unspecified"];
@@ -272,6 +275,7 @@ export default function useMemberFilters(members) {
     Gender: [],
     Category: [],
     Service: [],
+    Branch: [],
     Rank: [],
     "Equivalent Rank": [],
     Level: [],
@@ -440,6 +444,7 @@ export default function useMemberFilters(members) {
       const category = member.category || getMemberCategory(member);
       const service = member.service || getMemberService(member);
       const rank = member.rank || getMemberRank(member);
+      const branch = getBranchLabel(member.branch);
       const equivalentRank = getEquivalentRank(rank, service);
       const state = member.state || getMemberState(member);
       const city = member.city || getMemberCity(member);
@@ -462,6 +467,8 @@ export default function useMemberFilters(members) {
         __phoneLower: String(phone || "").toLowerCase(),
         __categoryLower: String(category || "").toLowerCase(),
         __serviceLower: String(service || "").toLowerCase(),
+        __branch: branch,
+        __branchLower: branch.toLowerCase(),
         __rankLower: String(rank || "").toLowerCase(),
         __equivalentRankLower: equivalentRank.toLowerCase(),
         __equivalentRank: equivalentRank,
@@ -512,6 +519,7 @@ export default function useMemberFilters(members) {
     const genderSet = new Set();
     const categorySet = new Set();
     const serviceSet = new Set();
+    const branchSet = new Set();
     const rankSet = new Set();
     const equivalentRankSet = new Set();
     const levelSet = new Set();
@@ -532,6 +540,7 @@ export default function useMemberFilters(members) {
       }
       if (member.category) categorySet.add(String(member.category).trim());
       if (member.service)      serviceSet.add(String(member.service).trim());
+      if (member.__branch)     branchSet.add(member.__branch);
       if (member.rank)         rankSet.add(String(member.rank).trim());
       if (member.__equivalentRank) equivalentRankSet.add(member.__equivalentRank);
       if (member.level)        levelSet.add(String(member.level).trim());
@@ -577,6 +586,7 @@ export default function useMemberFilters(members) {
       Gender:           toSorted(genderSet),
       Category:         toSorted(categorySet),
       Service:          toSorted(serviceSet),
+      Branch:           toSorted(branchSet),
       Rank:             toSorted(rankSet),
       // Senior to junior (not alphabetical), only levels some member has.
       "Equivalent Rank": EQUIVALENT_RANKS.filter((level) => equivalentRankSet.has(level)),
@@ -628,6 +638,7 @@ export default function useMemberFilters(members) {
         Gender: [],
         Category: [],
         Service: [],
+        Branch: [],
         Rank: [],
         "Equivalent Rank": [],
         Level: [],
@@ -831,6 +842,14 @@ export default function useMemberFilters(members) {
           continue;
         }
 
+        if (key === "Branch") {
+          if (!values.includes(member.__branchLower)) {
+            matchesSidebar = false;
+            break;
+          }
+          continue;
+        }
+
         if (key === "Equivalent Rank") {
           if (!values.includes(member.__equivalentRankLower)) {
             matchesSidebar = false;
@@ -930,6 +949,7 @@ export default function useMemberFilters(members) {
     "Gender",
     "Category",
     "Service",
+    "Branch",
     "Rank",
     "Equivalent Rank",
     "Level",
@@ -1085,7 +1105,9 @@ export default function useMemberFilters(members) {
               key: filterKey,
               label: filterKey,
               options: filterOptions[filterKey] || [],
-              emptyText: filterKey.startsWith("Recruitment ") ? recruitmentEmptyText : undefined,
+              emptyText: filterKey.startsWith("Recruitment ") ? recruitmentEmptyText
+                // Members come from the daily snapshot (7 AM IST); one built before this field was added has no branches.
+                : filterKey === "Branch" ? "Branches appear after the next daily member update (7 AM)." : undefined,
               selected: sidebarFilters[filterKey] || [],
               onChange: (next) => handleFilterChange(filterKey, next),
             })),

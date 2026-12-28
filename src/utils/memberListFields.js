@@ -13,7 +13,7 @@
 export const MEMBER_LIST_FIELDS = [
   "uid", "email", "phone_number", "display_name", "displayName", "dateofbirth", "photo_url", "first_name", "last_name",
   "member_id", "entry_date", "country", "whatsapp", "state", "district", "city", "permanent_address",
-  "gender", "pincode", "service", "rank", "level", "trade", "year_of_commission",
+  "gender", "pincode", "service", "branch", "rank", "level", "trade", "year_of_commission",
   "actual_plan_date_of_retirement", "actual_retirement", "apply_job", "open_jobs", "education",
   "govt_experience", "corporate_experience", "total_experience", "work_experience", "it_skills", "mba",
   "english", "current_ctc", "expected_ctc", "notice_period", "current_location", "preferred_job_location",

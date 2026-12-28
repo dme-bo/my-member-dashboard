@@ -21,6 +21,7 @@ export const WATCHED_FIELDS = [
   "gender",
   "pincode",
   "service",
+  "branch",
   "rank",
   "level",
   "trade",
