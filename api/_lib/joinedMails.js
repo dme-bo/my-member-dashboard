@@ -89,11 +89,6 @@ const table = (headers, rows) =>
   rows.map((row) => `<tr>${row.map((cell) => `<td>${cell?.html ?? escapeHtml(cell || "-")}`).join("")}`).join("\n") +
   `</table>`;
 
-const stats = (items) =>
-  `<table width="100%" bgcolor="#f8fafc" cellpadding="12" style="border-collapse:collapse"><tr>${items
-    .map(([value, label]) => `<td align="center" style="font-size:12px;color:#4b5563"><b style="font-size:22px;color:${BLUE}">${value}</b><br>${escapeHtml(label)}</td>`)
-    .join("")}</tr></table>`;
-
 const note = (text) => `<div style="font-size:12px;color:#4b5563;margin:3px 0 10px">${escapeHtml(text)}</div>`;
 const section = (title, subtitle, body) =>
   `<div style="margin-top:26px"><div style="font-size:17px;font-weight:700;color:#111827">${escapeHtml(title)}</div>${note(subtitle)}${body}</div>`;
@@ -120,12 +115,6 @@ export function buildRatingsMail({ projects, recruitment }, today) {
   const blacklistedIn = (list) => String(list.filter((m) => m.blacklisted).length);
 
   const html = page("Work-Related Ratings", today,
-    stats([
-      [fromProjects.length + fromRecruitment.length, "Members rated"],
-      [`${average([...projectStars, ...recruitmentStars])} ★`, "Average rating"],
-      [`${fromProjects.length} of ${count(projects.length)}`, "Project joiners rated"],
-      [`${fromRecruitment.length} of ${count(recruitment.length)}`, "Recruitment joiners rated"],
-    ]) +
     section("Rating summary", "Number of members at each rating, out of 5",
       table(["Rating", "Project", "Recruitment"], [
         ...[5, 4, 3, 2, 1].map((n) => [starCell({ stars: n }), tally(projectStars, n), tally(recruitmentStars, n)]),
@@ -170,12 +159,6 @@ export function buildJoinedMail({ projects, recruitment }, today) {
   }).join("");
 
   const html = page("Members Joined: Projects and Recruitment", today,
-    stats([
-      [count(projects.length), "Joined in projects"],
-      [projectLists.length, "Projects"],
-      [placed.length - left, "Joined via recruitment"],
-      [left, "Joined, then left"],
-    ]) +
     section("Recruitment", "The recruitment tracker does not provide joining dates.",
       table(["Name", "Mobile", "Role", "Client", "Status"], placed.map((m) => [m.name, m.mobile, m.role, m.client, m.status]))) +
     section("Projects", `${count(projects.length)} joinings by ${count(people)} members, listed project by project. Dates are as recorded in the project portal and may not be the actual joining dates. The same list is in the attached Excel file.`, projectHtml)
