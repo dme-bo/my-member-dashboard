@@ -34,7 +34,6 @@ export async function loadJoinedData() {
 
   const projects = (portal?.clients || []).flatMap((client) =>
     (client.users || []).filter((user) => clean(user.project)).map((user) => ({
-      id: clean(user.userId) || mobileOf(user.mobile),
       name: clean(user.name),
       mobile: mobileOf(user.mobile),
       project: clean(user.project),
@@ -91,7 +90,7 @@ const table = (headers, rows) =>
 
 const note = (text) => `<div style="font-size:12px;color:#4b5563;margin:3px 0 10px">${escapeHtml(text)}</div>`;
 const section = (title, subtitle, body) =>
-  `<div style="margin-top:26px"><div style="font-size:17px;font-weight:700;color:#111827">${escapeHtml(title)}</div>${note(subtitle)}${body}</div>`;
+  `<div style="margin-top:26px"><div style="font-size:17px;font-weight:700;color:#111827">${escapeHtml(title)}</div>${subtitle ? note(subtitle) : ""}${body}</div>`;
 
 const page = (title, today, body) => `
 <div style="background:#f3f4f6;padding:24px 12px;font-family:'Segoe UI',Arial,sans-serif">
@@ -145,7 +144,6 @@ export function buildJoinedMail({ projects, recruitment }, today) {
   const projectLists = [...groups.values()].sort((a, b) => a.length - b.length);
   const placed = [...recruitment].sort((a, b) => a.client.toLowerCase().localeCompare(b.client.toLowerCase()) || byName(a, b));
   const left = placed.filter((m) => /^left$/i.test(m.status)).length;
-  const people = new Set(projects.map((m) => m.id)).size;
 
   const projectHtml = projectLists.map((members) => {
     const { project, client } = members[0];
@@ -161,7 +159,7 @@ export function buildJoinedMail({ projects, recruitment }, today) {
   const html = page("Members Joined: Projects and Recruitment", today,
     section("Recruitment", "The recruitment tracker does not provide joining dates.",
       table(["Name", "Mobile", "Role", "Client", "Status"], placed.map((m) => [m.name, m.mobile, m.role, m.client, m.status]))) +
-    section("Projects", `${count(projects.length)} joinings by ${count(people)} members, listed project by project. Dates are as recorded in the project portal and may not be the actual joining dates. The same list is in the attached Excel file.`, projectHtml)
+    section("Projects", "", projectHtml)
   );
 
   const workbook = XLSX.utils.book_new();
