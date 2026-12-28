@@ -2,7 +2,7 @@ import nodemailer from "nodemailer";
 import { buildJoinedMail, buildRatingsMail, loadJoinedData } from "../joinedMails.js";
 
 // Fixed on purpose (no ?to= override): these mails list members' mobile numbers.
-const RECIPIENTS = "dme@briskolive.com";
+const RECIPIENTS = "dme@briskolive.com, members@briskolive.com";
 
 // Weekly cron (vercel.json): sends the ratings mail and the members-joined mail.
 export default async function handler(req, res) {
