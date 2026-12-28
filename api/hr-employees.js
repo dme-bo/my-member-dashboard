@@ -1,5 +1,6 @@
 import clientsJoined from "./_lib/handlers/clients-joined.js";
 import memberSnapshot from "./_lib/handlers/member-snapshot.js";
+import sendJoinedMails from "./_lib/handlers/send-joined-mails.js";
 
 const HR_EMPLOYEES_API_URL = "https://hr.briskolive.com/api/external/employees";
 
@@ -9,6 +10,9 @@ export default async function handler(req, res) {
   if (req.query?.action === "clients-joined") return clientsJoined(req, res);
   // Also /api/member-snapshot and /api/build-member-snapshot (see memberSnapshot.js).
   if (req.query?.action === "member-snapshot" || req.query?.action === "build-member-snapshot") return memberSnapshot(req, res);
+
+  // Also /api/send-joined-mails: weekly ratings + members-joined mails.
+  if (req.query?.action === "send-joined-mails") return sendJoinedMails(req, res);
 
   if (req.method !== "GET") {
     res.setHeader("Allow", "GET");
