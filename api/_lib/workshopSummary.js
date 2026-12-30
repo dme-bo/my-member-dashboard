@@ -108,7 +108,7 @@ export async function buildTeamSummary(db, session, now = Date.now()) {
       : [{ label, value: "Not uploaded yet" }];
   const lines = [
     "Dear All,",
-    `I am pleased to inform you that the members workshop for the month of ${month} was successfully conducted ${whenPhrase(session.date, now)}${time ? ` at ${time}` : ""}. The workshop went well, and participants were actively engaged throughout.`,
+    `The members workshop for the month of ${month} was conducted ${whenPhrase(session.date, now)}${time ? ` at ${time}` : ""}. Please find the details below.`,
     ...(topic ? [{ label: "Topic", value: topic }] : []),
     ...(trainer ? [{ label: "Trainer", value: trainer }] : []),
 

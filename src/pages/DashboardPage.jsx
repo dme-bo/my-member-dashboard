@@ -16,7 +16,7 @@ import { parseMemberDate } from '../utils/memberFields';
 import { formatDateDDMMMYYYY } from '../utils/dateFormat';
 import { collection, db, getDocs } from '../firestoreClient';
 import { multiGroupLabels, groupByLabel } from '../utils/multiGroup';
-import { buildRankHierarchy } from '../utils/rankHierarchy';
+import { buildRankHierarchy, NOT_IN_HIERARCHY } from '../utils/rankHierarchy';
 
 // Finance analytics are only needed once the Finance tab is opened.
 const FinanceAnalytics = lazy(() => import('../components/FinanceAnalytics'));
@@ -486,10 +486,13 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
     };
   }, [filteredMembers, loading]);
 
-  const rankHierarchy = useMemo(
+  const rankBlocks = useMemo(
     () => (rankView === 'hierarchy' ? buildRankHierarchy(filteredMembers) : []),
     [rankView, filteredMembers]
   );
+  // Ranks that don't fit the member's service are only counted in a note.
+  const rankHierarchy = rankBlocks.filter((group) => group.name !== NOT_IN_HIERARCHY);
+  const unmatchedRanks = rankBlocks.find((group) => group.name === NOT_IN_HIERARCHY)?.total || 0;
   const rankHierarchyMax = Math.max(1, ...rankHierarchy.flatMap((group) => group.entries.map(([, count]) => count)));
 
   // react-google-charts treats any new `data` array reference as new data and
@@ -1664,6 +1667,11 @@ export default function DashboardPage({ memberRecords = [], membersLoading = fal
                         <BarList entries={group.entries} total={analytics.rankTotal} color={BO_PRIMARY} scaleMax={rankHierarchyMax} />
                       </div>
                     ))}
+                    {unmatchedRanks > 0 && (
+                      <p style={{ margin: 0, fontSize: 12.5, color: '#64748b' }}>
+                        {unmatchedRanks.toLocaleString()} not shown: rank or service needs correction
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <>

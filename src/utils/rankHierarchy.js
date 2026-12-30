@@ -3,6 +3,7 @@
 //
 // Each ladder is written junior to senior, in the sheet's order. BRO, MES and
 // Police have no service in the sheet, so they are matched on category.
+// DC in CRPF is not in the sheet; added on request (2026-12-29).
 const LADDERS = {
   Army: "Sep, L/Nk, Nk, Hav, Nb Sub, Sub, Sub Maj, H/Lt, H/Capt, Lt, Capt, Maj, Lt Col, Col, Brig, Maj Gen, Lt Gen, Gen, Fd Mshl",
   Navy: "OS, LSM, PO, CPO, MCPO II, MCPO I, Sub Lt, Lt (IN), Lt Cdr, Cdr, Capt (IN), Cmde, R Adm, V Adm, Adm, Fleet Adm",
@@ -11,7 +12,7 @@ const LADDERS = {
   BSF: "Constable, HC, ASI, SI, Insp, DC, 2IC, Comdt, DIG, IG, ADG, SDG, DG",
   CISF: "Constable, HC, ASI, SI, Insp, Sub Maj, AC, DC, Comdt, Addl DIG, DIG, IG, ADG, DG",
   "Coast Guard": "Navik, Uttam Navik, Pradhan Navik, Adhikari, Uttam Adhikari, Pradhan Adhikari, AC, DC, Comdt, DIG, IG, ADG, DG",
-  CRPF: "Constable, HC, ASI, SI, Insp, AC, ASP, SP, SSP, DIG, IG, ADG, SDG, DG",
+  CRPF: "Constable, HC, ASI, SI, Insp, AC, DC, ASP, SP, SSP, DIG, IG, ADG, SDG, DG",
   ITBP: "Constable, HC, ASI, SI, Insp, Sub Maj, AC, DC, 2IC, Comdt, DIG, ADG, DG",
   SFF: "Sep, Nk, Hav, Nb Sub, Sub, Sub Maj, H/Lt, H/Capt, Lt, Capt, Maj, Lt Col, Col, Brig, Maj Gen",
   SSB: "Constable, HC, ASI, SI, Insp, AC, DC, Comdt, DIG, IG, ADG, SDG, DG",
