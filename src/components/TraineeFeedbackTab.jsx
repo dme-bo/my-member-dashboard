@@ -157,7 +157,7 @@ export default function TraineeFeedbackTab({ session, memberById }) {
             <table className="wsd-table">
               <thead>
                 <tr>
-                  <th>#</th><th>Trainee</th><th>Category</th>
+                  <th>#</th><th>Trainee</th>
                   {RATINGS.map(({ key, label }) => <th key={key}>{label}</th>)}
                   <th>Session length</th><th>Comments</th><th>Submitted</th>
                 </tr>
@@ -173,7 +173,6 @@ export default function TraineeFeedbackTab({ session, memberById }) {
                         {member && getMemberPhone(member) && <div className="tft-muted" style={{ fontSize: 12 }}>{getMemberPhone(member)}</div>}
                         {item.attended === false && <div style={{ fontSize: 11, color: "#b45309" }}>Says did not attend</div>}
                       </td>
-                      <td>{item.participant_category || "-"}</td>
                       {RATINGS.map(({ key }) => <td key={key}><Stars value={ratingOf(item[key])} /></td>)}
                       <td>{item.duration_appropriate || "-"}</td>
                       <td className="tft-comment">{item.comments ? String(item.comments) : <span className="tft-muted">-</span>}</td>
